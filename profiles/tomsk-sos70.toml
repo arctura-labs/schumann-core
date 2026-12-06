@@ -5,7 +5,12 @@
 # A different layout must fail validation and be re-measured by a person, never rescaled.
 
 source = "tomsk"
-urls = ["https://sos70.ru/provider.php?file=shm.jpg"]
+# Primary source, then a byte-identical public copy (stale cached copies are rejected
+# by the date-label and staleness guards).
+urls = [
+    "https://sos70.ru/provider.php?file=shm.jpg",
+    "https://theswissfrequency.com/schumann/schumann.jpg",
+]
 timezone = "Asia/Tomsk"
 station_timezone_original = "UTC+7"
 max_staleness_minutes = 180

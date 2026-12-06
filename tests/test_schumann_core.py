@@ -346,7 +346,10 @@ class FetcherTest(unittest.TestCase):
             fetcher.fetch_station(StationFetchConfig(source="tomsk", urls=("https://down.example/a.png",)))
 
     def test_profile_sources_are_https_sos70_copies(self) -> None:
-        self.assertEqual(PROFILE.urls, ("https://sos70.ru/provider.php?file=shm.jpg",))
+        self.assertEqual(
+            PROFILE.urls,
+            ("https://sos70.ru/provider.php?file=shm.jpg", "https://theswissfrequency.com/schumann/schumann.jpg"),
+        )
         self.assertEqual(PROFILE.minutes_per_px, 3)
 
 
