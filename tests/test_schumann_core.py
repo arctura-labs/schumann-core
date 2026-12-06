@@ -1,371 +1,463 @@
-"""Unit tests covering calibration, UTC conversion, DATA_CONTRACT adherence, fetcher, and atomic output."""
+"""Unit tests on synthetic images with the real profile layout (no third-party images needed)."""
 
 from __future__ import annotations
 
 import json
+import os
 import stat
 import tempfile
 import unittest
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+from unittest import mock
+from zoneinfo import ZoneInfo
 
 import httpx
 import numpy as np
 
 from calibrator import ColorbarCalibrator
 from extractor import (
-    CUMIANA_PROFILE,
     SCHEMA_VERSION,
-    TOMSK_PROFILE,
+    LayoutError,
     SpectrogramExtractor,
-    tomsk_to_utc,
+    StaleSourceError,
     validate_dataset_contract,
 )
-from fetcher import FetchError, SpectrogramFetcher, StationFetchConfig
-from main import build_incremental_slice, main, run_pipeline, write_json_atomic
+from fetcher import DEFAULT_USER_AGENT, FetchError, SpectrogramFetcher, StationFetchConfig
+from main import WebhookError, build_incremental_slice, main, run_pipeline, write_json_atomic
 from tests.synthetic_spectrogram import (
+    PROFILE,
     build_synthetic_palette,
+    data_end_for,
     generate_synthetic_spectrogram,
     image_to_png_bytes,
+    plot_column,
 )
 
+TOMSK = ZoneInfo("Asia/Tomsk")
+DAY1 = date(2026, 12, 3)
+# Data drawn up to 20:15 Tomsk (13:15Z) on the third canvas day; fetched 5 minutes later.
+LAST_LOCAL = datetime(2026, 12, 5, 20, 15)
+REFERENCE = datetime(2026, 12, 5, 13, 20, tzinfo=timezone.utc)
+END_COL = data_end_for(PROFILE, DAY1, LAST_LOCAL)
 
-class SchumannCoreTestSuite(unittest.TestCase):
-    """Comprehensive verification of schumann-core extraction engine."""
 
+def synthetic(**kwargs: Any):
+    kwargs.setdefault("data_end_col", END_COL)
+    return generate_synthetic_spectrogram(day1=DAY1, **kwargs)
+
+
+class CalibrationTest(unittest.TestCase):
     def test_dynamic_colorbar_calibration_cielab_and_rgb(self) -> None:
         """Calibrator recovers [0..1000] scale dynamically from standard and custom colorbars."""
-        img = generate_synthetic_spectrogram(draw_colorbar_border_ticks=True)
+        img = synthetic(draw_colorbar_border_ticks=True)
         lut = build_synthetic_palette()
         sample_levels = [0, 120, 250, 490, 640, 820, 1000]
         sample_pixels = np.array([[lut[level] for level in sample_levels]], dtype=np.uint8)
 
         for space in ("cielab", "rgb"):
             calibrator = ColorbarCalibrator(color_space=space)
-            calibration = calibrator.calibrate_from_image(img, TOMSK_PROFILE.colorbar_bbox)
+            calibration = calibrator.calibrate_from_image(img, PROFILE.colorbar_bbox)
             mapped = calibrator.map_pixels(sample_pixels, calibration)[0]
             for expected, actual in zip(sample_levels, mapped, strict=True):
-                self.assertAlmostEqual(
-                    int(actual),
-                    expected,
-                    delta=6,
-                    msg=f"Mismatch in {space} space: expected {expected}, got {actual}",
-                )
+                self.assertAlmostEqual(int(actual), expected, delta=6, msg=f"{space}: {expected} vs {actual}")
 
-        # Verify completely non-standard palette (purple -> teal -> gold) without hardcoded tables
-        custom_stops = (
-            (0, (35, 10, 65)),
-            (500, (20, 145, 140)),
-            (1000, (250, 215, 45)),
-        )
-        custom_img = generate_synthetic_spectrogram(color_stops=custom_stops)
+        custom_stops = ((0, (35, 10, 65)), (500, (20, 145, 140)), (1000, (250, 215, 45)))
+        custom_img = synthetic(color_stops=custom_stops)
         custom_lut = build_synthetic_palette(custom_stops)
         calibrator = ColorbarCalibrator(color_space="cielab")
-        cal = calibrator.calibrate_from_image(custom_img, TOMSK_PROFILE.colorbar_bbox)
+        cal = calibrator.calibrate_from_image(custom_img, PROFILE.colorbar_bbox)
         probe = np.array([[custom_lut[0], custom_lut[500], custom_lut[1000]]], dtype=np.uint8)
         recovered = calibrator.map_pixels(probe, cal)[0].tolist()
         self.assertAlmostEqual(recovered[0], 0, delta=5)
         self.assertAlmostEqual(recovered[1], 500, delta=6)
         self.assertAlmostEqual(recovered[2], 1000, delta=5)
 
-    def test_tomsk_utc_plus_7_conversion_and_day_rollover(self) -> None:
-        """Tomsk timestamps (UTC+7) convert strictly to ISO-8601 UTC ('Z') including day rollovers."""
-        # Exact DATA_CONTRACT.md example: 20:15 in Tomsk (UTC+7) == 13:15Z in UTC
-        tomsk_evening = datetime(2026, 12, 5, 20, 15, 0)
-        converted = tomsk_to_utc(tomsk_evening)
-        self.assertEqual(converted, datetime(2026, 12, 5, 13, 15, 0, tzinfo=timezone.utc))
 
-        # Early-morning Tomsk timestamp crosses backward into previous UTC calendar day
-        tomsk_early = datetime(2026, 12, 5, 3, 10, 0)
-        converted_rollover = tomsk_to_utc(tomsk_early)
-        self.assertEqual(converted_rollover, datetime(2026, 12, 4, 20, 10, 0, tzinfo=timezone.utc))
+class TimeAxisTest(unittest.TestCase):
+    def test_axis_is_anchored_on_image_columns_and_dates(self) -> None:
+        """Timestamps come from the pixel column and the image dates, not from the clock."""
+        ds = SpectrogramExtractor().extract(synthetic(), PROFILE, reference_utc=REFERENCE)
+        self.assertEqual(ds["station_timezone_original"], "UTC+7")
+        self.assertEqual(ds["generated_at_utc"], "2026-12-05T13:20:00Z")
+        self.assertEqual(ds["timestamps_utc"][0], "2026-12-04T13:15:00Z")
+        self.assertEqual(ds["timestamps_utc"][1], "2026-12-04T13:18:00Z")
+        self.assertEqual(ds["timestamps_utc"][-1], "2026-12-05T13:15:00Z")
+        self.assertEqual(len(ds["timestamps_utc"]), 481)  # 24 h at 3 min, both ends included
+        self.assertEqual(len(set(ds["timestamps_utc"])), 481)  # 24:00 duplicate column skipped
+        self.assertEqual(ds["quality"]["status"], "ok")
 
-        # Verify full 24h axis extracted from Tomsk synthetic spectrogram
-        img = generate_synthetic_spectrogram(profile=TOMSK_PROFILE)
-        extractor = SpectrogramExtractor()
-        dataset = extractor.extract(
-            img,
-            profile=TOMSK_PROFILE,
-            station_end_time=tomsk_evening,
-            generated_at_utc=datetime(2026, 12, 5, 13, 15, 0, tzinfo=timezone.utc),
+        full = SpectrogramExtractor().extract(
+            synthetic(), PROFILE, reference_utc=REFERENCE, extract_full_canvas=True
         )
+        self.assertEqual(full["timestamps_utc"][0], "2026-12-02T17:00:00Z")  # 00:00 Tomsk on day 1
+        self.assertEqual(full["timestamps_utc"][-1], "2026-12-05T13:15:00Z")
+        self.assertEqual(len(full["timestamps_utc"]), 480 * 2 + 406)
 
-        self.assertEqual(dataset["source"], "tomsk")
-        self.assertEqual(dataset["station_timezone_original"], "UTC+7")
-        self.assertEqual(dataset["generated_at_utc"], "2026-12-05T13:15:00Z")
-        self.assertEqual(dataset["timestamps_utc"][0], "2026-12-04T13:15:00Z")
-        self.assertEqual(dataset["timestamps_utc"][1], "2026-12-04T13:20:00Z")
-        self.assertEqual(dataset["timestamps_utc"][-1], "2026-12-05T13:15:00Z")
-        self.assertEqual(len(dataset["timestamps_utc"]), 289)
+    def test_reference_clock_does_not_move_the_axis(self) -> None:
+        """A later fetch of the same image yields the same timestamps (no 'now'-based shift)."""
+        later = REFERENCE + timedelta(minutes=50)
+        a = SpectrogramExtractor().extract(synthetic(), PROFILE, reference_utc=REFERENCE)
+        b = SpectrogramExtractor().extract(synthetic(), PROFILE, reference_utc=later)
+        self.assertEqual(a["timestamps_utc"], b["timestamps_utc"])
 
-    def test_data_contract_and_harmonic_extraction_accuracy(self) -> None:
-        """Extracted dataset adheres strictly to DATA_CONTRACT.md and recovers all 5 Schumann modes."""
-        expected_modes = {
-            7.83: 820,
-            14.3: 640,
-            20.8: 490,
-            27.3: 360,
-            33.8: 250,
-        }
+    def test_canvas_not_rolled_over_after_midnight(self) -> None:
+        """At 00:05 Tomsk the server may still serve yesterday's canvas: day 1 recedes one day."""
+        last = datetime(2026, 12, 5, 23, 51)
+        img = generate_synthetic_spectrogram(day1=DAY1, data_end_col=data_end_for(PROFILE, DAY1, last))
+        ref = datetime(2026, 12, 6, 0, 5, tzinfo=TOMSK).astimezone(timezone.utc)
+        ds = SpectrogramExtractor().extract(img, PROFILE, reference_utc=ref)
+        self.assertEqual(ds["timestamps_utc"][-1], "2026-12-05T16:51:00Z")
+        self.assertEqual(ds["quality"]["status"], "ok")
+
+    def test_rolled_canvas_right_after_midnight(self) -> None:
+        """The new canvas (day 3 = today) with a single column of data is read as today."""
+        day1 = date(2026, 12, 4)
         img = generate_synthetic_spectrogram(
-            profile=TOMSK_PROFILE,
-            background_intensity=120,
-            harmonic_amplitudes=expected_modes,
+            day1=day1, data_end_col=data_end_for(PROFILE, day1, datetime(2026, 12, 6, 0, 0))
         )
-        extractor = SpectrogramExtractor()
-        dataset = extractor.extract(
-            img,
-            profile=TOMSK_PROFILE,
-            station_end_time=datetime(2026, 12, 5, 20, 15, 0),
-        )
+        ref = datetime(2026, 12, 6, 0, 5, tzinfo=TOMSK).astimezone(timezone.utc)
+        ds = SpectrogramExtractor().extract(img, PROFILE, reference_utc=ref)
+        self.assertEqual(ds["timestamps_utc"][-1], "2026-12-05T17:00:00Z")
 
-        # Contract structural validation
-        validate_dataset_contract(dataset)
-        self.assertEqual(dataset["schema_version"], SCHEMA_VERSION)
-        self.assertEqual(dataset["frequency_axis_hz"][:4], [0.0, 0.1, 0.2, 0.3])
-        self.assertEqual(dataset["frequency_axis_hz"][-1], 40.0)
-        self.assertEqual(len(dataset["frequency_axis_hz"]), 401)
-
-        # Verify harmonic peak amplitudes recovered accurately (0 Hz at bottom -> 40 Hz at top)
-        for freq_hz, target_amp in expected_modes.items():
-            key = str(freq_hz)
-            series = dataset["harmonics"][key]
-            self.assertEqual(len(series), len(dataset["timestamps_utc"]))
-            median_val = float(np.median(series))
-            self.assertAlmostEqual(
-                median_val,
-                target_amp,
-                delta=20,
-                msg=f"Harmonic {key} Hz expected ~{target_amp}, got {median_val}",
+    def test_wrong_image_dates_raise(self) -> None:
+        """A stale mirror (labels from another date) is rejected instead of being relabelled."""
+        with self.assertRaises(StaleSourceError):
+            SpectrogramExtractor().extract(
+                synthetic(), PROFILE, reference_utc=REFERENCE + timedelta(days=7)
             )
+        mislabelled = synthetic(label_dates=[date(2025, 8, 30), date(2025, 8, 31), date(2025, 9, 1)])
+        with self.assertRaises(StaleSourceError):
+            SpectrogramExtractor().extract(mislabelled, PROFILE, reference_utc=REFERENCE)
 
-        # Verify quiet frequency bin away from harmonics (e.g., 3.0 Hz -> index 30) stays near 120
-        idx_3hz = dataset["frequency_axis_hz"].index(3.0)
-        self.assertAlmostEqual(dataset["intensities"][0][idx_3hz], 120, delta=15)
+    def test_stale_data_is_offline(self) -> None:
+        """Data ending more than max_staleness before the reference clock is offline."""
+        late = REFERENCE + timedelta(minutes=PROFILE.max_staleness_minutes + 10)
+        ds = SpectrogramExtractor().extract(synthetic(), PROFILE, reference_utc=late)
+        self.assertEqual(ds["quality"]["status"], "offline")
+        self.assertEqual(ds["timestamps_utc"][-1], "2026-12-05T13:15:00Z")
 
-    def test_blackout_and_whiteout_quality_detection(self) -> None:
-        """Extractor detects normal ('ok'), partial blackout/whiteout ('degraded'), and outage ('offline')."""
+    def test_long_upstream_delay_never_emits_zeros(self) -> None:
+        """A 2 h publishing delay moves the data end back; black future columns are not data."""
+        delayed_end = END_COL - 40
+        ds = SpectrogramExtractor().extract(
+            synthetic(data_end_col=delayed_end), PROFILE, reference_utc=REFERENCE
+        )
+        self.assertEqual(ds["timestamps_utc"][-1], "2026-12-05T11:15:00Z")
+        self.assertEqual(ds["quality"]["missing_columns"], 0)
+        self.assertFalse(any(all(v == 0 for v in row) for row in ds["intensities"]))
+
+
+class LayoutValidationTest(unittest.TestCase):
+    def test_resized_image_is_rejected(self) -> None:
+        img = synthetic().resize((1500, 460))
+        with self.assertRaises(LayoutError):
+            SpectrogramExtractor().extract(img, PROFILE, reference_utc=REFERENCE)
+
+    def test_shifted_layout_is_rejected(self) -> None:
+        arr = np.asarray(synthetic())
+        shifted = np.zeros_like(arr)
+        shifted[:, 5:] = arr[:, :-5]
+        from PIL import Image
+
+        with self.assertRaises(LayoutError):
+            SpectrogramExtractor().extract(Image.fromarray(shifted), PROFILE, reference_utc=REFERENCE)
+
+    def test_inverted_palette_is_rejected(self) -> None:
+        stops = ((0, (252, 248, 242)), (500, (40, 205, 85)), (1000, (0, 0, 30)))
+        with self.assertRaises(LayoutError):
+            SpectrogramExtractor().extract(synthetic(color_stops=stops), PROFILE, reference_utc=REFERENCE)
+
+    def test_unreadable_date_label_is_rejected(self) -> None:
+        arr = np.asarray(synthetic()).copy()
+        left, top, right, bottom = PROFILE.date_label_bbox
+        arr[top + 2 : top + 5, 290:300] = 255  # smudge over the first label
+        from PIL import Image
+
+        with self.assertRaises(LayoutError):
+            SpectrogramExtractor().extract(Image.fromarray(arr), PROFILE, reference_utc=REFERENCE)
+
+
+class ExtractionTest(unittest.TestCase):
+    def test_data_contract_and_harmonic_extraction_accuracy(self) -> None:
+        """Dataset adheres to DATA_CONTRACT.md and recovers all 5 Schumann modes."""
+        expected_modes = {7.83: 820, 14.3: 640, 20.8: 490, 27.3: 360, 33.8: 250}
+        ds = SpectrogramExtractor().extract(
+            synthetic(harmonic_amplitudes=expected_modes), PROFILE, reference_utc=REFERENCE
+        )
+        validate_dataset_contract(ds)
+        self.assertEqual(ds["schema_version"], SCHEMA_VERSION)
+        self.assertEqual(ds["frequency_axis_hz"][:4], [0.0, 0.1, 0.2, 0.3])
+        self.assertEqual(ds["frequency_axis_hz"][-1], 40.0)
+        self.assertEqual(len(ds["frequency_axis_hz"]), 401)
+
+        for freq_hz, target in expected_modes.items():
+            series = ds["harmonics"][str(freq_hz)]
+            self.assertEqual(len(series), len(ds["timestamps_utc"]))
+            self.assertAlmostEqual(float(np.median(series)), target, delta=20, msg=str(freq_hz))
+
+        idx_3hz = ds["frequency_axis_hz"].index(3.0)
+        self.assertAlmostEqual(ds["intensities"][0][idx_3hz], 120, delta=15)
+
+    def test_quality_whiteout_blackout_and_omitted_columns(self) -> None:
+        """Whiteout is measured, blackout columns are omitted from the payload and counted missing."""
         extractor = SpectrogramExtractor()
-        ref_time = datetime(2026, 12, 5, 13, 15, 0, tzinfo=timezone.utc)
+        whiteout = ((END_COL - 100, END_COL - 80), (200, 280))
+        ok = extractor.extract(synthetic(whiteout_patch=whiteout), PROFILE, reference_utc=REFERENCE)
+        self.assertEqual(ok["quality"]["status"], "ok")
+        self.assertGreater(ok["quality"]["saturation_ratio"], 0.0)
+        self.assertLess(ok["quality"]["saturation_ratio"], 0.25)
 
-        # 1. Healthy spectrogram with minor 2% whiteout burst inside active 24h slice -> status == 'ok'
-        healthy_img = generate_synthetic_spectrogram(
-            whiteout_patch=((0.70, 0.7333), (0.20, 0.40)),
+        gap = (END_COL - 200, END_COL - 152)
+        degraded = extractor.extract(synthetic(blackout_col_ranges=[gap]), PROFILE, reference_utc=REFERENCE)
+        self.assertEqual(degraded["quality"]["status"], "degraded")
+        self.assertEqual(degraded["quality"]["missing_columns"], 48)
+        self.assertEqual(len(degraded["timestamps_utc"]), 481 - 48)
+        self.assertFalse(any(all(v == 0 for v in row) for row in degraded["intensities"]))
+        gap_start = datetime(2026, 12, 5, 20, 15, tzinfo=TOMSK) - timedelta(minutes=3 * 198)
+        self.assertNotIn(
+            gap_start.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), degraded["timestamps_utc"]
         )
-        ok_ds = extractor.extract(healthy_img, reference_utc=ref_time)
-        self.assertEqual(ok_ds["quality"]["status"], "ok")
-        self.assertEqual(ok_ds["quality"]["missing_columns"], 0)
-        self.assertAlmostEqual(ok_ds["quality"]["saturation_ratio"], 0.02, delta=0.01)
 
-        # 2. Partial station downtime (10% of active 24h window blacked out) -> status == 'degraded'
-        degraded_img = generate_synthetic_spectrogram(
-            blackout_col_ranges=[(0.70, 0.7333)],
+        outage = extractor.extract(
+            synthetic(blackout_col_ranges=[(END_COL - 400, END_COL - 5)]), PROFILE, reference_utc=REFERENCE
         )
-        deg_ds = extractor.extract(degraded_img, reference_utc=ref_time)
-        self.assertEqual(deg_ds["quality"]["status"], "degraded")
-        self.assertGreater(deg_ds["quality"]["missing_columns"], 20)
-        # Blackout columns must have all-zero intensities
-        self.assertTrue(any(all(v == 0 for v in col) for col in deg_ds["intensities"]))
+        self.assertEqual(outage["quality"]["status"], "offline")
 
-        # 3. Severe station outage (60% columns blacked out) -> status == 'offline'
-        offline_img = generate_synthetic_spectrogram(
-            blackout_col_ranges=[(0.40, 1.00)],
-        )
-        off_ds = extractor.extract(offline_img, reference_utc=ref_time)
-        self.assertEqual(off_ds["quality"]["status"], "offline")
+    def test_logo_overlay_is_ignored(self) -> None:
+        """The overlay logo is neither data, saturation, nor a data-end marker."""
+        logo_left = PROFILE.ignore_rects[0][0] - PROFILE.plot_bbox[0]
+        last = datetime(2026, 12, 5, 23, 0)  # data reaches under the logo
+        img = generate_synthetic_spectrogram(day1=DAY1, data_end_col=data_end_for(PROFILE, DAY1, last))
+        self.assertLess(logo_left, plot_column(PROFILE, DAY1, last))
+        ref = datetime(2026, 12, 5, 23, 5, tzinfo=TOMSK).astimezone(timezone.utc)
+        ds = SpectrogramExtractor().extract(img, PROFILE, reference_utc=ref)
+        self.assertEqual(ds["quality"]["saturation_ratio"], 0.0)
+        self.assertEqual(ds["timestamps_utc"][-1], "2026-12-05T16:00:00Z")
+        self.assertEqual(ds["intensities"][-1][0], 0)  # 0 Hz cell under the logo carries no data
 
+        # Without data under the logo, the logo itself must not extend the data end
+        ds_short = SpectrogramExtractor().extract(synthetic(), PROFILE, reference_utc=REFERENCE)
+        self.assertEqual(ds_short["timestamps_utc"][-1], "2026-12-05T13:15:00Z")
+
+
+class FetcherTest(unittest.TestCase):
     def test_fetcher_retry_backoff_and_checksum_skip(self) -> None:
-        """Fetcher retries transient 503 errors with exponential backoff and detects unchanged SHA-256."""
-        png_bytes = image_to_png_bytes(generate_synthetic_spectrogram())
+        png_bytes = image_to_png_bytes(synthetic())
         attempts = 0
-        recorded_sleeps: list[float] = []
+        sleeps: list[float] = []
+        user_agents: list[str] = []
 
         def handler(request: httpx.Request) -> httpx.Response:
             nonlocal attempts
             attempts += 1
+            user_agents.append(request.headers["User-Agent"])
             if attempts < 3:
                 return httpx.Response(503, content=b"Service Unavailable", request=request)
             return httpx.Response(200, content=png_bytes, request=request)
 
         fetcher = SpectrogramFetcher(
-            max_retries=3,
-            backoff_base_seconds=1.0,
-            sleep_fn=recorded_sleeps.append,
-            transport=httpx.MockTransport(handler),
+            max_retries=3, backoff_base_seconds=1.0, sleep_fn=sleeps.append, transport=httpx.MockTransport(handler)
         )
         cfg = StationFetchConfig(source="tomsk", urls=("https://example.test/shm.png",))
 
         with tempfile.TemporaryDirectory() as tmp_dir:
-            base = Path(tmp_dir)
-            state_path = base / ".schumann_state.json"
-            output_path = base / "latest_24h.json"
-
+            state_path = Path(tmp_dir) / ".schumann_state.json"
+            output_path = Path(tmp_dir) / "latest_24h.json"
             result = fetcher.fetch_station(cfg, state_path=state_path, output_path=output_path)
             self.assertEqual(attempts, 3)
-            self.assertEqual(recorded_sleeps, [1.0, 2.0])
+            self.assertEqual(sleeps, [1.0, 2.0])
             self.assertFalse(result.unchanged)
+            self.assertEqual(set(user_agents), {DEFAULT_USER_AGENT})
 
-            # Persist state and output file; next fetch with identical image marks unchanged=True
             write_json_atomic(state_path, {"source": "tomsk", "sha256": result.sha256})
             write_json_atomic(output_path, {"placeholder": True})
+            self.assertTrue(fetcher.fetch_station(cfg, state_path=state_path, output_path=output_path).unchanged)
 
-            second = fetcher.fetch_station(cfg, state_path=state_path, output_path=output_path)
-            self.assertTrue(second.unchanged)
-
-            # If latest_24h.json is missing, unchanged must be False so output gets regenerated
             output_path.unlink()
-            third = fetcher.fetch_station(cfg, state_path=state_path, output_path=output_path)
-            self.assertFalse(third.unchanged)
+            self.assertFalse(fetcher.fetch_station(cfg, state_path=state_path, output_path=output_path).unchanged)
 
-    def test_pipeline_atomic_write_offline_fallback_and_webhook(self) -> None:
-        """Full pipeline writes atomically (0644, no .tmp leftovers), falls back to Cumiana, and POSTs slices."""
-        tomsk_offline_bytes = image_to_png_bytes(
-            generate_synthetic_spectrogram(
-                profile=TOMSK_PROFILE,
-                blackout_col_ranges=[(0.0, 1.0)],
-            )
-        )
-        cumiana_healthy_bytes = image_to_png_bytes(
-            generate_synthetic_spectrogram(profile=CUMIANA_PROFILE)
-        )
-        webhook_payloads: list[dict[str, Any]] = []
+    def test_download_and_pixel_caps(self) -> None:
+        calls = 0
 
-        def upstream_handler(request: httpx.Request) -> httpx.Response:
-            url = str(request.url)
-            if "tomsk.example" in url:
-                return httpx.Response(200, content=tomsk_offline_bytes, request=request)
-            if "cumiana.example" in url:
-                return httpx.Response(200, content=cumiana_healthy_bytes, request=request)
-            return httpx.Response(404, request=request)
-
-        def webhook_handler(request: httpx.Request) -> httpx.Response:
-            self.assertEqual(request.headers.get("Authorization"), "Bearer test-token")
-            body = json.loads(request.content.decode("utf-8"))
-            validate_dataset_contract(body)
-            webhook_payloads.append(body)
-            return httpx.Response(200, json={"ingested": len(body["timestamps_utc"])}, request=request)
+        def big(request: httpx.Request) -> httpx.Response:
+            nonlocal calls
+            calls += 1
+            return httpx.Response(200, content=b"\xff" * 2048, request=request)
 
         fetcher = SpectrogramFetcher(
-            sleep_fn=lambda _: None,
-            transport=httpx.MockTransport(upstream_handler),
+            max_download_bytes=1024, sleep_fn=lambda _: None, transport=httpx.MockTransport(big)
         )
-        primary_cfg = StationFetchConfig(source="tomsk", urls=("https://tomsk.example/shm.png",))
-        fallback_cfg = StationFetchConfig(source="cumiana", urls=("https://cumiana.example/shm.png",))
+        cfg = StationFetchConfig(source="tomsk", urls=("https://example.test/shm.jpg",))
+        with self.assertRaises(FetchError):
+            fetcher.fetch_station(cfg)
+        self.assertEqual(calls, 1)  # oversize responses are not retried
 
-        with tempfile.TemporaryDirectory() as tmp_dir:
-            out_dir = Path(tmp_dir)
-            t1 = datetime(2026, 12, 5, 13, 15, 0, tzinfo=timezone.utc)
+        from PIL import Image
 
-            dataset = run_pipeline(
-                output_dir=out_dir,
-                fetcher=fetcher,
-                primary_fetch_config=primary_cfg,
-                fallback_fetch_config=fallback_cfg,
-                webhook_url="https://ingest.example/webhook",
-                webhook_token="test-token",
-                webhook_transport=httpx.MockTransport(webhook_handler),
-                sleep_fn=lambda _: None,
-                reference_utc=t1,
-            )
+        huge = image_to_png_bytes(Image.new("RGB", (4000, 1001)))
+        fetcher = SpectrogramFetcher(
+            transport=httpx.MockTransport(lambda r: httpx.Response(200, content=huge, request=r))
+        )
+        with self.assertRaises(FetchError):
+            fetcher.fetch_station(cfg)
 
-            self.assertIsNotNone(dataset)
-            assert dataset is not None
-            # Primary Tomsk was offline -> pipeline automatically fell back to Cumiana
-            self.assertEqual(dataset["source"], "cumiana")
-            self.assertEqual(dataset["quality"]["status"], "ok")
-
-            output_file = out_dir / "latest_24h.json"
-            self.assertTrue(output_file.is_file())
-            # Ensure world-readable permissions (0644) for static web servers and zero leftover .tmp files
-            file_mode = stat.S_IMODE(output_file.stat().st_mode)
-            self.assertEqual(file_mode, 0o644)
-            leftover_tmps = list(out_dir.glob("*.tmp"))
-            self.assertEqual(leftover_tmps, [])
-
-            # First webhook call delivers full 24h window (289 slices)
-            self.assertEqual(len(webhook_payloads), 1)
-            self.assertEqual(len(webhook_payloads[0]["timestamps_utc"]), 289)
-
-            # Verify incremental slice helper sends only newly elapsed slices + 2 overlap slices
-            t2 = datetime(2026, 12, 5, 13, 30, 0, tzinfo=timezone.utc)  # +15 min = 3 new 5-min slices
-            next_ds = SpectrogramExtractor().extract(
-                generate_synthetic_spectrogram(profile=CUMIANA_PROFILE),
-                profile=CUMIANA_PROFILE,
-                reference_utc=t2,
-            )
-            incremental = build_incremental_slice(
-                next_ds,
-                last_ingested_timestamp_utc="2026-12-05T13:15:00Z",
-                overlap_slices=2,
-            )
-            self.assertEqual(len(incremental["timestamps_utc"]), 5)  # 3 new + 2 overlap
-            self.assertEqual(incremental["timestamps_utc"][-1], "2026-12-05T13:30:00Z")
-
-    def test_fetcher_raises_when_all_stations_unreachable(self) -> None:
-        """Fetcher raises FetchError cleanly when both primary and fallback fail."""
+    def test_fetcher_raises_when_station_unreachable(self) -> None:
         fetcher = SpectrogramFetcher(
             max_retries=2,
             sleep_fn=lambda _: None,
             transport=httpx.MockTransport(lambda req: httpx.Response(502, request=req)),
         )
         with self.assertRaises(FetchError):
-            fetcher.fetch_with_fallback(
-                primary=StationFetchConfig(source="tomsk", urls=("https://down1.example/a.png",)),
-                fallback=StationFetchConfig(source="cumiana", urls=("https://down2.example/b.png",)),
-            )
+            fetcher.fetch_station(StationFetchConfig(source="tomsk", urls=("https://down.example/a.png",)))
+
+    def test_profile_has_only_the_primary_https_source(self) -> None:
+        self.assertEqual(PROFILE.urls, ("https://sos70.ru/provider.php?file=shm.jpg",))
+        self.assertEqual(PROFILE.minutes_per_px, 3)
+
+
+def _upstream(png: bytes) -> httpx.MockTransport:
+    return httpx.MockTransport(lambda r: httpx.Response(200, content=png, request=r))
+
+
+class PipelineTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.png = image_to_png_bytes(synthetic())
+        self.fetcher = SpectrogramFetcher(sleep_fn=lambda _: None, transport=_upstream(self.png))
+        self.payloads: list[dict[str, Any]] = []
+
+    def _webhook(self, status: int = 200) -> httpx.MockTransport:
+        def handler(request: httpx.Request) -> httpx.Response:
+            self.assertEqual(request.headers.get("Authorization"), "Bearer test-token")
+            body = json.loads(request.content.decode("utf-8"))
+            validate_dataset_contract(body)
+            self.payloads.append(body)
+            return httpx.Response(status, json={"detail": "rejected"}, request=request)
+
+        return httpx.MockTransport(handler)
+
+    def _run(self, out_dir: Path, status: int = 200, reference: datetime = REFERENCE, **kwargs: Any):
+        return run_pipeline(
+            output_dir=out_dir,
+            profile=PROFILE,
+            fetcher=self.fetcher,
+            webhook_url="https://ingest.example/webhook",
+            webhook_token="test-token",
+            webhook_transport=self._webhook(status),
+            sleep_fn=lambda _: None,
+            reference_utc=reference,
+            **kwargs,
+        )
+
+    def test_pipeline_atomic_write_state_and_webhook(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            out_dir = Path(tmp_dir)
+            dataset = self._run(out_dir)
+            assert dataset is not None
+            self.assertEqual(dataset["source"], "tomsk")
+
+            for name in ("latest_24h.json", "latest_72h.json"):
+                self.assertEqual(stat.S_IMODE((out_dir / name).stat().st_mode), 0o644)
+            self.assertEqual(list(out_dir.glob("*.tmp")), [])
+
+            # First delivery is the full canvas backfill
+            self.assertEqual(len(self.payloads), 1)
+            self.assertEqual(len(self.payloads[0]["timestamps_utc"]), 480 * 2 + 406)
+
+            state = json.loads((out_dir / ".schumann_state.json").read_text(encoding="utf-8"))
+            self.assertEqual(state["url"], "https://sos70.ru/provider.php?file=shm.jpg")
+            self.assertEqual(state["sha256_first_seen_utc"], "2026-12-05T13:20:00Z")
+            self.assertEqual(state["last_data_end_utc"], "2026-12-05T13:15:00Z")
+            self.assertEqual(state["last_ingested_timestamp_utc"], "2026-12-05T13:15:00Z")
+            self.assertEqual(state["webhook_synced"], "true")
+
+            # Unchanged image within max_staleness is skipped
+            self.assertIsNone(self._run(out_dir, reference=REFERENCE + timedelta(minutes=15)))
+
+            incremental = build_incremental_slice(dataset, "2026-12-05T13:09:00Z", overlap_slices=2)
+            self.assertEqual(incremental["timestamps_utc"][0], "2026-12-05T13:06:00Z")
+            self.assertEqual(incremental["timestamps_utc"][-1], "2026-12-05T13:15:00Z")
+
+    def test_frozen_upstream_image_becomes_offline_without_ingest(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            out_dir = Path(tmp_dir)
+            self._run(out_dir)
+            self.payloads.clear()
+            later = REFERENCE + timedelta(minutes=PROFILE.max_staleness_minutes + 15)
+            dataset = self._run(out_dir, reference=later)
+            assert dataset is not None
+            self.assertEqual(dataset["quality"]["status"], "offline")
+            self.assertEqual(self.payloads, [])
+            written = json.loads((out_dir / "latest_24h.json").read_text(encoding="utf-8"))
+            self.assertEqual(written["quality"]["status"], "offline")
+
+    def test_webhook_rejection_raises_after_writing_state(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            out_dir = Path(tmp_dir)
+            with self.assertRaises(WebhookError) as ctx:
+                self._run(out_dir, status=422)
+            self.assertIn("HTTP 422", str(ctx.exception))
+            self.assertIn("rejected", str(ctx.exception))
+            state = json.loads((out_dir / ".schumann_state.json").read_text(encoding="utf-8"))
+            self.assertEqual(state["webhook_synced"], "false")
+            self.assertNotIn("last_ingested_timestamp_utc", state)
+
+    def test_layout_failure_keeps_previous_outputs(self) -> None:
+        bad_png = image_to_png_bytes(synthetic().resize((1500, 460)))
+        self.fetcher = SpectrogramFetcher(sleep_fn=lambda _: None, transport=_upstream(bad_png))
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            out_dir = Path(tmp_dir)
+            for name in ("latest_24h.json", "latest_72h.json"):
+                write_json_atomic(out_dir / name, {"previous": True})
+            with self.assertRaises(LayoutError):
+                self._run(out_dir)
+            for name in ("latest_24h.json", "latest_72h.json"):
+                self.assertEqual(json.loads((out_dir / name).read_text(encoding="utf-8")), {"previous": True})
+            self.assertEqual(self.payloads, [])
+
+
+class CliTest(unittest.TestCase):
+    def _today_image(self, base: Path) -> Path:
+        now_local = datetime.now(TOMSK).replace(tzinfo=None)
+        day1 = now_local.date() - timedelta(days=2)
+        img = generate_synthetic_spectrogram(
+            day1=day1, data_end_col=data_end_for(PROFILE, day1, now_local - timedelta(minutes=10))
+        )
+        path = base / "synthetic_tomsk.png"
+        img.save(path, format="PNG")
+        return path
 
     def test_cli_offline_image_execution(self) -> None:
-        """CLI entrypoint processes a local spectrogram image and writes canonical latest_24h.json."""
         with tempfile.TemporaryDirectory() as tmp_dir:
             base = Path(tmp_dir)
-            img_path = base / "synthetic_tomsk.png"
+            img_path = self._today_image(base)
             out_dir = base / "out"
-            generate_synthetic_spectrogram(profile=TOMSK_PROFILE).save(img_path, format="PNG")
-
-            exit_code = main(
-                [
-                    "--input-image",
-                    str(img_path),
-                    "--source",
-                    "tomsk",
-                    "--output-dir",
-                    str(out_dir),
-                ]
-            )
+            with mock.patch.dict(os.environ, {"INGEST_WEBHOOK_URL": ""}):
+                exit_code = main(["--input-image", str(img_path), "--output-dir", str(out_dir)])
             self.assertEqual(exit_code, 0)
             written = json.loads((out_dir / "latest_24h.json").read_text(encoding="utf-8"))
             validate_dataset_contract(written)
             self.assertEqual(written["source"], "tomsk")
             self.assertEqual(written["station_timezone_original"], "UTC+7")
 
+    def test_cli_returns_nonzero_on_webhook_failure_and_layout_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            base = Path(tmp_dir)
+            img_path = self._today_image(base)
+            env = {"INGEST_WEBHOOK_URL": "https://ingest.example/webhook"}
+            with mock.patch.dict(os.environ, env), mock.patch(
+                "main.post_ingest_webhook", side_effect=WebhookError("HTTP 422: 'bad'")
+            ):
+                code = main(["--input-image", str(img_path), "--output-dir", str(base / "out")])
+            self.assertNotEqual(code, 0)
+
+            bad = base / "bad.png"
+            synthetic().resize((1500, 460)).save(bad, format="PNG")
+            code = main(["--input-image", str(bad), "--output-dir", str(base / "out2")])
+            self.assertNotEqual(code, 0)
+            self.assertFalse((base / "out2" / "latest_24h.json").exists())
+
 
 if __name__ == "__main__":
     unittest.main()
-
-
-class EdgeColumnTrimTest(unittest.TestCase):
-    """The newest, partially drawn observatory column must not become the 'latest' reading."""
-
-    def test_faint_trailing_column_is_trimmed(self) -> None:
-        from PIL import Image as PILImage
-
-        img = generate_synthetic_spectrogram(profile=TOMSK_PROFILE)
-        ref = datetime(2026, 12, 5, 13, 15, 0, tzinfo=timezone.utc)
-        baseline = SpectrogramExtractor().extract(img, profile=TOMSK_PROFILE, reference_utc=ref)
-
-        # Make the last 3 canvas columns of the "today" slice faint, like a half-painted column.
-        arr = np.asarray(img).copy()
-        left, top, right, bottom = TOMSK_PROFILE.plot_bbox
-        station_now = ref.astimezone(timezone(timedelta(hours=7)))
-        hours_in_day = station_now.hour + station_now.minute / 60.0
-        plot_w = right - left
-        end_frac = (48.0 + hours_in_day) / 72.0
-        col_end = left + int(round(end_frac * plot_w))
-        arr[top:bottom, col_end - 1 : col_end, :] = (6, 8, 40)
-        faint = PILImage.fromarray(arr)
-
-        trimmed = SpectrogramExtractor().extract(faint, profile=TOMSK_PROFILE, reference_utc=ref)
-        self.assertEqual(len(trimmed["timestamps_utc"]), len(baseline["timestamps_utc"]))
-        last_vals = trimmed["harmonics"]["7.83"][-3:]
-        self.assertTrue(all(v > 0 for v in last_vals), last_vals)

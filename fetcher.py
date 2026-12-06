@@ -5,7 +5,6 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
-import os
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -20,15 +19,9 @@ logger = logging.getLogger(__name__)
 
 StationSource = Literal["tomsk", "cumiana"]
 
-DEFAULT_TOMSK_URLS: tuple[str, ...] = (
-    "https://sos70.ru/provider.php?file=shm.jpg",
-    "http://sosrff.tsu.ru/new/shm.jpg",
-)
-
-DEFAULT_CUMIANA_URLS: tuple[str, ...] = (
-    "http://www.vlf.it/cumiana/last-shm.jpg",
-    "http://www.vlf.it/cumiana/last_E_24h.jpg",
-)
+DEFAULT_USER_AGENT: str = "schumann-core/1.0.0"
+MAX_DOWNLOAD_BYTES: int = 5 * 1024 * 1024
+MAX_IMAGE_PIXELS: int = 4_000_000
 
 RETRYABLE_STATUS_CODES: frozenset[int] = frozenset({408, 429, 500, 502, 503, 504})
 
@@ -39,26 +32,6 @@ class StationFetchConfig:
 
     source: StationSource
     urls: tuple[str, ...]
-
-    @classmethod
-    def default_tomsk(cls) -> StationFetchConfig:
-        raw_urls = os.getenv("TOMSK_SPECTROGRAM_URLS", "").strip()
-        urls = (
-            tuple(u.strip() for u in raw_urls.split(",") if u.strip())
-            if raw_urls
-            else DEFAULT_TOMSK_URLS
-        )
-        return cls(source="tomsk", urls=urls)
-
-    @classmethod
-    def default_cumiana(cls) -> StationFetchConfig:
-        raw_urls = os.getenv("CUMIANA_SPECTROGRAM_URLS", "").strip()
-        urls = (
-            tuple(u.strip() for u in raw_urls.split(",") if u.strip())
-            if raw_urls
-            else DEFAULT_CUMIANA_URLS
-        )
-        return cls(source="cumiana", urls=urls)
 
 
 @dataclass(slots=True)
@@ -76,6 +49,10 @@ class FetchResult:
 
 class FetchError(RuntimeError):
     """Raised when spectrogram acquisition fails across all configured URLs and retries."""
+
+
+class ResponseTooLargeError(FetchError):
+    """Raised when an upstream response exceeds the download size cap (never retried)."""
 
 
 def compute_sha256(data: bytes) -> str:
@@ -96,6 +73,19 @@ def load_fetch_state(state_path: Path | None) -> dict[str, str]:
     return {}
 
 
+def decode_rgb_image(raw_bytes: bytes, origin: str) -> Image.Image:
+    """Decode image bytes by magic number (Content-Type is ignored) with a pixel-count cap."""
+    try:
+        with Image.open(BytesIO(raw_bytes)) as img:
+            # Image.open only parses the header, so the cap runs before pixels are decoded.
+            if img.width * img.height > MAX_IMAGE_PIXELS:
+                raise FetchError(f"Image from {origin} is too large: {img.width}x{img.height}")
+            img.load()
+            return img.convert("RGB")
+    except (UnidentifiedImageError, OSError, ValueError, Image.DecompressionBombError) as exc:
+        raise FetchError(f"Invalid image payload from {origin}: {exc}") from exc
+
+
 class SpectrogramFetcher:
     """HTTP client acquiring spectrogram images with retry backoff and checksum comparison."""
 
@@ -105,7 +95,8 @@ class SpectrogramFetcher:
         connect_timeout_seconds: float = 5.0,
         max_retries: int = 3,
         backoff_base_seconds: float = 1.0,
-        user_agent: str = "schumann-core/1.0 (+https://github.com/open-source/schumann-core)",
+        user_agent: str = DEFAULT_USER_AGENT,
+        max_download_bytes: int = MAX_DOWNLOAD_BYTES,
         sleep_fn: Callable[[float], None] = time.sleep,
         transport: httpx.BaseTransport | None = None,
     ) -> None:
@@ -116,6 +107,7 @@ class SpectrogramFetcher:
             connect=min(connect_timeout_seconds, timeout_seconds),
         )
         self.max_retries = max_retries
+        self.max_download_bytes = max_download_bytes
         self.backoff_base_seconds = backoff_base_seconds
         self.headers = {
             "User-Agent": user_agent,
@@ -129,17 +121,26 @@ class SpectrogramFetcher:
         last_exc: Exception | None = None
         for attempt in range(1, self.max_retries + 1):
             try:
-                response = client.get(url)
-                if response.status_code in RETRYABLE_STATUS_CODES:
-                    raise httpx.HTTPStatusError(
-                        f"Retryable HTTP {response.status_code} from {url}",
-                        request=response.request,
-                        response=response,
-                    )
-                response.raise_for_status()
-                if not response.content:
+                with client.stream("GET", url) as response:
+                    if response.status_code in RETRYABLE_STATUS_CODES:
+                        raise httpx.HTTPStatusError(
+                            f"Retryable HTTP {response.status_code} from {url}",
+                            request=response.request,
+                            response=response,
+                        )
+                    response.raise_for_status()
+                    body = bytearray()
+                    for chunk in response.iter_bytes():
+                        body.extend(chunk)
+                        if len(body) > self.max_download_bytes:
+                            raise ResponseTooLargeError(
+                                f"Response from {url} exceeds {self.max_download_bytes} bytes"
+                            )
+                if not body:
                     raise FetchError(f"Empty response body from {url}")
-                return response.content
+                return bytes(body)
+            except ResponseTooLargeError:
+                raise
             except (httpx.TransportError, httpx.TimeoutException, httpx.HTTPStatusError, FetchError) as exc:
                 if (
                     isinstance(exc, httpx.HTTPStatusError)
@@ -166,22 +167,13 @@ class SpectrogramFetcher:
             f"Exhausted {self.max_retries} attempts fetching {url}: {last_exc}"
         ) from last_exc
 
-    @staticmethod
-    def _decode_rgb_image(raw_bytes: bytes, url: str) -> Image.Image:
-        try:
-            with Image.open(BytesIO(raw_bytes)) as img:
-                img.load()
-                return img.convert("RGB")
-        except (UnidentifiedImageError, OSError, ValueError) as exc:
-            raise FetchError(f"Invalid image payload from {url}: {exc}") from exc
-
     def fetch_station(
         self,
         config: StationFetchConfig,
         state_path: Path | None = None,
         output_path: Path | None = None,
     ) -> FetchResult:
-        """Fetch spectrogram from a specific station across its mirror URLs."""
+        """Fetch the spectrogram from the first configured URL that returns a valid image."""
         if not config.urls:
             raise FetchError(f"No URLs configured for station '{config.source}'")
 
@@ -198,7 +190,7 @@ class SpectrogramFetcher:
             for url in config.urls:
                 try:
                     raw_bytes = self._download_url(client, url)
-                    image = self._decode_rgb_image(raw_bytes, url)
+                    image = decode_rgb_image(raw_bytes, url)
                     digest = compute_sha256(raw_bytes)
                     unchanged = (
                         output_exists
@@ -221,35 +213,3 @@ class SpectrogramFetcher:
         raise FetchError(
             f"All URLs failed for station '{config.source}': {'; '.join(errors)}"
         )
-
-    def fetch_with_fallback(
-        self,
-        primary: StationFetchConfig | None = None,
-        fallback: StationFetchConfig | None = None,
-        state_path: Path | None = None,
-        output_path: Path | None = None,
-    ) -> FetchResult:
-        """Fetch primary station (Tomsk) first, falling back to Cumiana on failure."""
-        primary_cfg = primary or StationFetchConfig.default_tomsk()
-        fallback_cfg = fallback or StationFetchConfig.default_cumiana()
-
-        try:
-            return self.fetch_station(primary_cfg, state_path=state_path, output_path=output_path)
-        except FetchError as primary_exc:
-            logger.warning(
-                "Primary station '%s' unavailable (%s). Falling back to '%s'.",
-                primary_cfg.source,
-                primary_exc,
-                fallback_cfg.source,
-            )
-            try:
-                return self.fetch_station(
-                    fallback_cfg,
-                    state_path=state_path,
-                    output_path=output_path,
-                )
-            except FetchError as fallback_exc:
-                raise FetchError(
-                    f"Both primary ({primary_cfg.source}) and fallback ({fallback_cfg.source}) "
-                    f"stations failed. Primary: {primary_exc} | Fallback: {fallback_exc}"
-                ) from fallback_exc

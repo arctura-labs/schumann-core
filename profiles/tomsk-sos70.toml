@@ -1,0 +1,73 @@
+# Tomsk Space Observing System (SOS70) 3-day spectrogram.
+# Every coordinate below was measured on the pixel grid of real 1540x460 images
+# (sos70.ru, 2026-12-06; sosrff.tsu.ru mirror, 2025-09-01). Rectangles are
+# [left, top, right, bottom) in image pixels, right/bottom exclusive.
+# A different layout must fail validation and be re-measured by a person, never rescaled.
+
+source = "tomsk"
+urls = ["https://sos70.ru/provider.php?file=shm.jpg"]
+timezone = "Asia/Tomsk"
+station_timezone_original = "UTC+7"
+max_staleness_minutes = 180
+
+reference_size = [1540, 460]
+
+# Plot interior inside the white frame (frame at x=59/1501, y=29/430).
+# Frequency ticks: y=30 is 0.0 Hz and y=430 is 40.0 Hz, 0.1 Hz per row.
+plot_bbox = [60, 30, 1501, 430]
+zero_hz_at_top = true
+freq_min_hz = 0.0
+freq_max_hz = 40.0
+
+# Time axis: hour ticks every 20 px (3 min/px). Each day starts 481 px after the
+# previous one (hour-0 ticks at x=60, 541 and 1022), so the 481st column of a day
+# is its 24:00 sample and duplicates the next day's 00:00 column.
+days = 3
+day_width_px = 481
+minutes_per_px = 3
+window_hours = 24.0
+# The newest data column is partially drawn / blurred into the black "future" area
+# by JPEG (measured on the 2026-12-06 image), so it is dropped.
+trailing_partial_px = 1
+
+# Legend bar interior (white frame at x=1509/1531, y=114/422): top row white, bottom row black.
+colorbar_bbox = [1512, 116, 1528, 422]
+colorbar_trim_px = 1
+# Legend ends: black at the bottom (L* < 10), white at the top (L* > 90).
+palette_bottom_max_lstar = 10.0
+palette_top_min_lstar = 90.0
+
+# SOS70 logo overlapping the top-right corner of the plot (0 to ~7.4 Hz, last ~3 h of day 3).
+ignore_rects = [[1436, 0, 1540, 105]]
+
+# Date labels ("4.12.2026") above each day, 9 px tall glyphs, <= 3 px apart within a label.
+date_label_bbox = [60, 7, 1436, 16]
+date_label_format = "%d.%m.%Y"
+date_label_gap_px = 10
+
+# White frame lines that must be present (pixels under ignore_rects are skipped).
+frame_lines = [
+    [59, 29, 1502, 30],
+    [59, 430, 1502, 431],
+    [59, 29, 60, 431],
+    [1501, 29, 1502, 431],
+    [1509, 114, 1532, 115],
+    [1509, 422, 1532, 423],
+    [1509, 114, 1510, 423],
+    [1531, 114, 1532, 423],
+]
+
+# Pixel-font glyph templates for the date labels ('#' = ink), taken from the
+# date labels and hour-axis labels of the real images.
+[glyphs]
+"." = [".", ".", ".", ".", ".", ".", ".", ".", "#"]
+"0" = [".###.", "#...#", "#...#", "#...#", "#...#", "#...#", "#...#", "#...#", ".###."]
+"1" = ["..#", "###", "..#", "..#", "..#", "..#", "..#", "..#", "..#"]
+"2" = [".###.", "#...#", "....#", "....#", "...#.", "..#..", ".#...", "#....", "#####"]
+"3" = [".###.", "#...#", "....#", "....#", "..##.", "....#", "....#", "#...#", ".###."]
+"4" = ["...#.", "..##.", "..##.", ".#.#.", ".#.#.", "#..#.", "#####", "...#.", "...#."]
+"5" = ["#####", "#....", "#....", "####.", "#...#", "....#", "....#", "#...#", ".###."]
+"6" = [".###.", "#...#", "#....", "#....", "####.", "#...#", "#...#", "#...#", ".###."]
+"7" = ["#####", "....#", "...#.", "...#.", "..#..", "..#..", ".#...", ".#...", ".#..."]
+"8" = [".###.", "#...#", "#...#", "#...#", ".###.", "#...#", "#...#", "#...#", ".###."]
+"9" = [".###.", "#...#", "#...#", "#...#", ".####", "....#", "....#", "#...#", ".###."]
