@@ -10,12 +10,14 @@ Without it these tests are skipped.
 from __future__ import annotations
 
 import os
+import tempfile
 import unittest
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import numpy as np
+import httpx
 from PIL import Image
 
 from calibrator import ColorbarCalibrator, rgb_to_cielab
@@ -26,6 +28,7 @@ from extractor import (
     read_date_labels,
     validate_layout,
 )
+from main import run_pipeline
 from tests.synthetic_spectrogram import PROFILE
 
 GOLDEN_DIR = os.getenv("SCHUMANN_GOLDEN_DIR", "")
@@ -131,6 +134,27 @@ class GoldenTomskTest(unittest.TestCase):
         ds = self.extractor.extract(Image.fromarray(arr), PROFILE, reference_utc=DOWNLOADED_AT)
         self.assertFalse(any(all(v == 0 for v in row) for row in ds["intensities"]))
         self.assertEqual(ds["timestamps_utc"][-1], "2026-12-05T22:33:00Z")  # x=1133 -> 05:33 Tomsk
+
+    def test_12_pipeline_writes_and_ingests_nothing_on_stale_or_altered_image(self) -> None:
+        posted: list[httpx.Request] = []
+        webhook = httpx.MockTransport(lambda r: posted.append(r) or httpx.Response(200, request=r))
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            out_dir = Path(tmp_dir)
+            resized = out_dir / "resized.png"
+            self.sos.resize((1500, 450)).save(resized)
+            for image, error in ((Path(GOLDEN_DIR) / "tomsk-tsu.jpg", StaleSourceError), (resized, LayoutError)):
+                with self.assertRaises(error):
+                    run_pipeline(
+                        output_dir=out_dir,
+                        profile=PROFILE,
+                        webhook_url="https://ingest.example/webhook",
+                        webhook_token="t",
+                        webhook_transport=webhook,
+                        reference_utc=DOWNLOADED_AT,
+                        input_image_path=image,
+                    )
+            self.assertEqual(sorted(p.name for p in out_dir.iterdir()), ["resized.png"])
+            self.assertEqual(posted, [])
 
 
 if __name__ == "__main__":
