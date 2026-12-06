@@ -125,10 +125,23 @@ class TimeAxisTest(unittest.TestCase):
 
     def test_wrong_image_dates_raise(self) -> None:
         """A stale mirror (labels from another date) is rejected instead of being relabelled."""
-        with self.assertRaises(StaleSourceError):
+        with self.assertRaisesRegex(
+            StaleSourceError, r"2026-12-03\.\.2026-12-05 do not match today's canvas 2026-12-10\.\.2026-12-12 at"
+        ):
             SpectrogramExtractor().extract(
                 synthetic(), PROFILE, reference_utc=REFERENCE + timedelta(days=7)
             )
+        # An old canvas with a full third day: the message keeps today's expectation first
+        old_full = generate_synthetic_spectrogram(
+            day1=DAY1,
+            data_end_col=data_end_for(PROFILE, DAY1, datetime(2026, 12, 5, 23, 51)),
+            label_dates=[date(2025, 8, 30), date(2025, 8, 31), date(2025, 9, 1)],
+        )
+        ref = datetime(2026, 12, 5, 9, 19, tzinfo=TOMSK).astimezone(timezone.utc)
+        with self.assertRaisesRegex(
+            StaleSourceError, r"today's canvas 2026-12-03\.\.2026-12-05 \(or 2026-12-02\.\.2026-12-04 before rollover"
+        ):
+            SpectrogramExtractor().extract(old_full, PROFILE, reference_utc=ref)
         mislabelled = synthetic(label_dates=[date(2025, 8, 30), date(2025, 8, 31), date(2025, 9, 1)])
         with self.assertRaises(StaleSourceError):
             SpectrogramExtractor().extract(mislabelled, PROFILE, reference_utc=REFERENCE)

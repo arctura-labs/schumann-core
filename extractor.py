@@ -268,25 +268,28 @@ class SpectrogramExtractor:
         tz = ZoneInfo(profile.timezone)
         now_utc = reference_utc or datetime.now(timezone.utc)
         local_today = now_utc.astimezone(tz).date()
-        day1 = local_today - timedelta(days=profile.days - 1)
+        today_day1 = local_today - timedelta(days=profile.days - 1)
 
         def col_time(day_one: date, col: int) -> datetime:
             midnight = datetime.combine(day_one, time(0), tzinfo=tz)
             return midnight + timedelta(days=int(col_day[col]), minutes=int(col_minute[col]))
 
-        if col_time(day1, end_col) > now_utc + FUTURE_TOLERANCE:
-            day1 -= timedelta(days=1)
-        expected = [day1 + timedelta(days=i) for i in range(profile.days)]
+        not_rolled_over = col_time(today_day1, end_col) > now_utc + FUTURE_TOLERANCE
+        day1 = today_day1 - timedelta(days=1) if not_rolled_over else today_day1
         labels = read_date_labels(rgb, profile)
-        if labels != expected:
+        if labels != [day1 + timedelta(days=i) for i in range(profile.days)]:
+
+            def span(first: date) -> str:
+                return f"{first.isoformat()}..{(first + timedelta(days=profile.days - 1)).isoformat()}"
+
             raise StaleSourceError(
-                f"Image date labels {[d.isoformat() for d in labels]} != expected "
-                f"{[d.isoformat() for d in expected]} at {format_utc_iso8601(now_utc)}"
+                f"Image date labels {span(labels[0])} do not match today's canvas {span(today_day1)}"
+                f"{' (or ' + span(day1) + ' before rollover, as the data end implies)' if not_rolled_over else ''}"
+                f" at {format_utc_iso8601(now_utc)}"
             )
 
         col_utc = [col_time(day1, c).astimezone(timezone.utc) if valid_col[c] else None for c in range(plot_w)]
-        end_utc = col_utc[end_col]
-        assert end_utc is not None
+        end_utc = col_time(day1, end_col).astimezone(timezone.utc)
         stale = now_utc - end_utc > timedelta(minutes=profile.max_staleness_minutes)
 
         # 4. Window columns (oldest -> newest), up to the data end.
