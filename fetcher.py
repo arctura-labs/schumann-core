@@ -55,6 +55,15 @@ class ResponseTooLargeError(FetchError):
     """Raised when an upstream response exceeds the download size cap (never retried)."""
 
 
+class InsecureURLError(FetchError):
+    """Raised when a request (including a redirect hop) is not HTTPS (never retried)."""
+
+
+def _require_https(request: httpx.Request) -> None:
+    if request.url.scheme != "https":
+        raise InsecureURLError(f"Refusing non-HTTPS request to {request.url}")
+
+
 def compute_sha256(data: bytes) -> str:
     """Return the hexadecimal SHA-256 digest of raw image bytes."""
     return hashlib.sha256(data).hexdigest()
@@ -76,7 +85,8 @@ def load_fetch_state(state_path: Path | None) -> dict[str, str]:
 def decode_rgb_image(raw_bytes: bytes, origin: str) -> Image.Image:
     """Decode image bytes by magic number (Content-Type is ignored) with a pixel-count cap."""
     try:
-        with Image.open(BytesIO(raw_bytes)) as img:
+        # Only the formats real sources use; other Pillow parsers stay unreachable.
+        with Image.open(BytesIO(raw_bytes), formats=("JPEG", "PNG")) as img:
             # Image.open only parses the header, so the cap runs before pixels are decoded.
             if img.width * img.height > MAX_IMAGE_PIXELS:
                 raise FetchError(f"Image from {origin} is too large: {img.width}x{img.height}")
@@ -113,6 +123,8 @@ class SpectrogramFetcher:
             "User-Agent": user_agent,
             "Accept": "image/png,image/jpeg,image/*;q=0.9,*/*;q=0.5",
             "Cache-Control": "no-cache",
+            # Keeps the byte cap meaningful: no transparent decompression of the body.
+            "Accept-Encoding": "identity",
         }
         self._sleep = sleep_fn
         self._transport = transport
@@ -139,8 +151,10 @@ class SpectrogramFetcher:
                 if not body:
                     raise FetchError(f"Empty response body from {url}")
                 return bytes(body)
-            except ResponseTooLargeError:
+            except (ResponseTooLargeError, InsecureURLError):
                 raise
+            except httpx.TooManyRedirects as exc:
+                raise FetchError(f"Too many redirects fetching {url}") from exc
             except (httpx.TransportError, httpx.TimeoutException, httpx.HTTPStatusError, FetchError) as exc:
                 if (
                     isinstance(exc, httpx.HTTPStatusError)
@@ -185,6 +199,8 @@ class SpectrogramFetcher:
             timeout=self.timeout,
             headers=self.headers,
             follow_redirects=True,
+            max_redirects=3,
+            event_hooks={"request": [_require_https]},
             transport=self._transport,
         ) as client:
             for url in config.urls:

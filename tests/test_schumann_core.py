@@ -246,13 +246,15 @@ class FetcherTest(unittest.TestCase):
     def test_fetcher_retry_backoff_and_checksum_skip(self) -> None:
         png_bytes = image_to_png_bytes(synthetic())
         attempts = 0
+        identity_requests = 0
         sleeps: list[float] = []
         user_agents: list[str] = []
 
         def handler(request: httpx.Request) -> httpx.Response:
-            nonlocal attempts
+            nonlocal attempts, identity_requests
             attempts += 1
             user_agents.append(request.headers["User-Agent"])
+            identity_requests += request.headers.get("Accept-Encoding") == "identity"
             if attempts < 3:
                 return httpx.Response(503, content=b"Service Unavailable", request=request)
             return httpx.Response(200, content=png_bytes, request=request)
@@ -270,6 +272,7 @@ class FetcherTest(unittest.TestCase):
             self.assertEqual(sleeps, [1.0, 2.0])
             self.assertFalse(result.unchanged)
             self.assertEqual(set(user_agents), {DEFAULT_USER_AGENT})
+            self.assertEqual(identity_requests, attempts)
 
             write_json_atomic(state_path, {"source": "tomsk", "sha256": result.sha256})
             write_json_atomic(output_path, {"placeholder": True})
@@ -302,6 +305,34 @@ class FetcherTest(unittest.TestCase):
         )
         with self.assertRaises(FetchError):
             fetcher.fetch_station(cfg)
+
+    def test_non_https_redirect_is_refused_without_retry(self) -> None:
+        calls: list[str] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            calls.append(str(request.url))
+            return httpx.Response(302, headers={"Location": "http://example.test/shm.jpg"}, request=request)
+
+        fetcher = SpectrogramFetcher(sleep_fn=lambda _: None, transport=httpx.MockTransport(handler))
+        with self.assertRaises(FetchError):
+            fetcher.fetch_station(StationFetchConfig(source="tomsk", urls=("https://example.test/shm.jpg",)))
+        self.assertEqual(calls, ["https://example.test/shm.jpg"])
+
+    def test_only_jpeg_and_png_are_decoded(self) -> None:
+        from io import BytesIO
+
+        from PIL import Image
+
+        from fetcher import decode_rgb_image
+
+        for fmt in ("GIF", "BMP", "TIFF"):
+            buf = BytesIO()
+            Image.new("RGB", (8, 8)).save(buf, format=fmt)
+            with self.assertRaises(FetchError, msg=fmt):
+                decode_rgb_image(buf.getvalue(), fmt)
+        buf = BytesIO()
+        Image.new("RGB", (8, 8)).save(buf, format="JPEG")
+        self.assertEqual(decode_rgb_image(buf.getvalue(), "jpeg").size, (8, 8))
 
     def test_fetcher_raises_when_station_unreachable(self) -> None:
         fetcher = SpectrogramFetcher(
