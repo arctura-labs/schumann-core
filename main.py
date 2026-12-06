@@ -25,6 +25,7 @@ from extractor import (
 )
 from fetcher import (
     DEFAULT_USER_AGENT,
+    RETRYABLE_STATUS_CODES,
     FetchResult,
     SpectrogramFetcher,
     StationFetchConfig,
@@ -32,8 +33,6 @@ from fetcher import (
     decode_rgb_image,
     load_fetch_state,
 )
-
-RETRYABLE_STATUS_CODES = frozenset({408, 429, 500, 502, 503, 504})
 
 logger = logging.getLogger("schumann_core")
 
@@ -65,6 +64,14 @@ def write_json_atomic(target_path: Path, payload: dict[str, Any], compact: bool 
     except BaseException:
         tmp_path.unlink(missing_ok=True)
         raise
+
+
+def _parse_utc(value: str) -> datetime:
+    """Parse an ISO-8601 UTC timestamp; naive or malformed values raise ValueError."""
+    parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    if parsed.tzinfo is None:
+        raise ValueError(f"Timestamp without time zone: {value!r}")
+    return parsed
 
 
 def build_incremental_slice(
@@ -181,8 +188,9 @@ def run_pipeline(
     """Execute a complete fetch -> validate -> extract -> atomic write -> optional webhook cycle.
 
     Returns the written 24h dataset, or None when skipped because the upstream image is unchanged.
-    Layout/date errors raise before anything is written. Stale data is written with status
-    "offline" and is never ingested. Raises WebhookError (after writing outputs and state)
+    Layout/date errors raise before anything is written. Stale or frozen data is written with
+    status "offline" and is never ingested; other datasets (even "offline" because of gaps or
+    saturation) are ingested incrementally from the full canvas. Raises WebhookError (after writing outputs and state)
     when the webhook fails.
     """
     output_path = output_dir / output_filename
@@ -220,10 +228,17 @@ def run_pipeline(
         )
 
     now_utc = reference_utc or fetch.fetched_at_utc
+    max_staleness = timedelta(minutes=profile.max_staleness_minutes)
     first_seen = now_utc
     if prior_state.get("sha256") == fetch.sha256 and prior_state.get("sha256_first_seen_utc"):
-        first_seen = datetime.fromisoformat(prior_state["sha256_first_seen_utc"].replace("Z", "+00:00"))
-    frozen = now_utc - first_seen > timedelta(minutes=profile.max_staleness_minutes)
+        try:
+            first_seen = _parse_utc(prior_state["sha256_first_seen_utc"])
+        except ValueError:
+            logger.warning(
+                "Ignoring malformed sha256_first_seen_utc %r in state; restarting the clock.",
+                prior_state["sha256_first_seen_utc"],
+            )
+    frozen = now_utc - first_seen > max_staleness
 
     if fetch.unchanged and not force and webhook_already_ok and multi_day_path.is_file() and not frozen:
         logger.info(
@@ -263,15 +278,20 @@ def run_pipeline(
 
     webhook_error: WebhookError | None = None
     last_ingested_ts = prior_state.get("last_ingested_timestamp_utc")
-    if resolved_webhook_url and dataset["quality"]["status"] == "offline":
-        logger.warning("Dataset is offline; nothing ingested.")
+    # Only stale or frozen data is withheld; gaps and saturation still leave real measurements.
+    data_end_utc = _parse_utc(full_canvas_dataset["timestamps_utc"][-1])
+    stale = frozen or now_utc - data_end_utc > max_staleness
+    webhook_attempted = False
+    if resolved_webhook_url and stale:
+        logger.warning("Data ends at %s (stale or frozen upstream); nothing ingested.", data_end_utc)
     elif resolved_webhook_url:
         needs_full_backfill = (not last_ingested_ts) or force or multi_day_was_missing
         slice_payload = (
             full_canvas_dataset
             if needs_full_backfill
-            else build_incremental_slice(dataset, last_ingested_ts)
+            else build_incremental_slice(full_canvas_dataset, last_ingested_ts)
         )
+        webhook_attempted = True
         try:
             post_ingest_webhook(
                 webhook_url=resolved_webhook_url,
@@ -292,7 +312,11 @@ def run_pipeline(
         "sha256_first_seen_utc": first_seen.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "updated_at_utc": dataset["generated_at_utc"],
         "last_data_end_utc": full_canvas_dataset["timestamps_utc"][-1],
-        "webhook_synced": "false" if webhook_error else "true",
+        "webhook_synced": (
+            ("false" if webhook_error else "true")
+            if webhook_attempted
+            else prior_state.get("webhook_synced", "true")
+        ),
     }
     if last_ingested_ts:
         new_state["last_ingested_timestamp_utc"] = last_ingested_ts
@@ -379,7 +403,7 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 0
     except Exception as exc:
-        logger.error("Pipeline execution failed: %s", exc)
+        logger.exception("Pipeline execution failed: %s", exc)
         return 1
 
 

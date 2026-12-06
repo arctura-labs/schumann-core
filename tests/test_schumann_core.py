@@ -449,6 +449,61 @@ class PipelineTest(unittest.TestCase):
             written = json.loads((out_dir / "latest_24h.json").read_text(encoding="utf-8"))
             self.assertEqual(written["quality"]["status"], "offline")
 
+    def test_incremental_after_outage_longer_than_24h_uses_the_full_canvas(self) -> None:
+        day1 = date(2026, 12, 2)
+        first_png = image_to_png_bytes(
+            generate_synthetic_spectrogram(
+                day1=day1, data_end_col=data_end_for(PROFILE, day1, datetime(2026, 12, 4, 5, 0))
+            )
+        )
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            out_dir = Path(tmp_dir)
+            self.fetcher = SpectrogramFetcher(sleep_fn=lambda _: None, transport=_upstream(first_png))
+            self._run(out_dir, reference=datetime(2026, 12, 4, 5, 5, tzinfo=TOMSK).astimezone(timezone.utc))
+            self.fetcher = SpectrogramFetcher(sleep_fn=lambda _: None, transport=_upstream(self.png))
+            self._run(out_dir)  # 39 h later
+
+            self.assertEqual(len(self.payloads), 2)
+            resumed = self.payloads[1]["timestamps_utc"]
+            self.assertEqual(resumed[0], "2026-12-03T21:57:00Z")  # 2 overlap slices up to the last ingested 22:00Z
+            self.assertEqual(resumed[-1], "2026-12-05T13:15:00Z")
+            self.assertEqual(len(resumed), 381 + 406)
+
+    def test_offline_by_gaps_is_still_ingested(self) -> None:
+        png = image_to_png_bytes(synthetic(blackout_col_ranges=[(END_COL - 400, END_COL - 5)]))
+        self.fetcher = SpectrogramFetcher(sleep_fn=lambda _: None, transport=_upstream(png))
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            dataset = self._run(Path(tmp_dir))
+            assert dataset is not None
+            self.assertEqual(dataset["quality"]["status"], "offline")
+            self.assertEqual(len(self.payloads), 1)
+
+    def test_webhook_synced_is_kept_when_nothing_was_sent(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            out_dir = Path(tmp_dir)
+            with self.assertRaises(WebhookError):
+                self._run(out_dir, status=422)
+            later = REFERENCE + timedelta(minutes=PROFILE.max_staleness_minutes + 15)
+            self.payloads.clear()
+            self._run(out_dir, reference=later)  # frozen image: no delivery attempted
+            self.assertEqual(self.payloads, [])
+            state = json.loads((out_dir / ".schumann_state.json").read_text(encoding="utf-8"))
+            self.assertEqual(state["webhook_synced"], "false")
+
+    def test_malformed_first_seen_restarts_the_clock(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            out_dir = Path(tmp_dir)
+            self._run(out_dir)
+            state_path = out_dir / ".schumann_state.json"
+            for bad in ("not-a-date", "2026-12-05T10:00:00"):
+                state = json.loads(state_path.read_text(encoding="utf-8"))
+                state.update(sha256_first_seen_utc=bad, webhook_synced="false")
+                write_json_atomic(state_path, state)
+                with self.assertLogs("schumann_core", level="WARNING"):
+                    self._run(out_dir, reference=REFERENCE + timedelta(minutes=5))
+                state = json.loads(state_path.read_text(encoding="utf-8"))
+                self.assertEqual(state["sha256_first_seen_utc"], "2026-12-05T13:25:00Z")
+
     def test_webhook_rejection_raises_after_writing_state(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
             out_dir = Path(tmp_dir)
