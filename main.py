@@ -9,29 +9,28 @@ import os
 import sys
 import tempfile
 import time
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable
 
 import httpx
-from PIL import Image
 
 from calibrator import ColorSpace, ColorbarCalibrator
 from extractor import (
-    CUMIANA_PROFILE,
-    DEFAULT_PROFILES,
-    TOMSK_PROFILE,
+    DEFAULT_PROFILE_PATH,
     SpectrogramExtractor,
     StationProfile,
+    load_profile,
     validate_dataset_contract,
 )
 from fetcher import (
-    FetchError,
+    DEFAULT_USER_AGENT,
+    RETRYABLE_STATUS_CODES,
     FetchResult,
     SpectrogramFetcher,
     StationFetchConfig,
-    StationSource,
     compute_sha256,
+    decode_rgb_image,
     load_fetch_state,
 )
 
@@ -65,6 +64,14 @@ def write_json_atomic(target_path: Path, payload: dict[str, Any], compact: bool 
     except BaseException:
         tmp_path.unlink(missing_ok=True)
         raise
+
+
+def _parse_utc(value: str) -> datetime:
+    """Parse an ISO-8601 UTC timestamp; naive or malformed values raise ValueError."""
+    parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    if parsed.tzinfo is None:
+        raise ValueError(f"Timestamp without time zone: {value!r}")
+    return parsed
 
 
 def build_incremental_slice(
@@ -103,6 +110,10 @@ def build_incremental_slice(
     return sliced
 
 
+class WebhookError(RuntimeError):
+    """Raised when the ingestion webhook rejects or never acknowledges a payload."""
+
+
 def post_ingest_webhook(
     webhook_url: str,
     payload: dict[str, Any],
@@ -123,7 +134,7 @@ def post_ingest_webhook(
         for attempt in range(1, max_retries + 1):
             try:
                 response = client.post(webhook_url, json=payload)
-                if response.status_code in {408, 429, 500, 502, 503, 504}:
+                if response.status_code in RETRYABLE_STATUS_CODES:
                     raise httpx.HTTPStatusError(
                         f"Retryable webhook HTTP {response.status_code}",
                         request=response.request,
@@ -140,7 +151,7 @@ def post_ingest_webhook(
                 last_exc = exc
                 if (
                     isinstance(exc, httpx.HTTPStatusError)
-                    and exc.response.status_code not in {408, 429, 500, 502, 503, 504}
+                    and exc.response.status_code not in RETRYABLE_STATUS_CODES
                 ):
                     break
                 if attempt < max_retries:
@@ -154,17 +165,18 @@ def post_ingest_webhook(
                     )
                     sleep_fn(delay)
 
-    raise RuntimeError(f"Failed to deliver payload to webhook {webhook_url}: {last_exc}") from last_exc
+    detail = str(last_exc)
+    if isinstance(last_exc, httpx.HTTPStatusError):
+        detail = f"HTTP {last_exc.response.status_code}: {last_exc.response.text[:300]!r}"
+    raise WebhookError(f"Failed to deliver payload to webhook {webhook_url}: {detail}") from last_exc
 
 
 def run_pipeline(
     output_dir: Path,
+    profile: StationProfile,
     output_filename: str = "latest_24h.json",
     fetcher: SpectrogramFetcher | None = None,
     extractor: SpectrogramExtractor | None = None,
-    primary_fetch_config: StationFetchConfig | None = None,
-    fallback_fetch_config: StationFetchConfig | None = None,
-    profiles: dict[StationSource, StationProfile] | None = None,
     force: bool = False,
     webhook_url: str | None = None,
     webhook_token: str | None = None,
@@ -172,15 +184,18 @@ def run_pipeline(
     sleep_fn: Callable[[float], None] = time.sleep,
     reference_utc: datetime | None = None,
     input_image_path: Path | None = None,
-    input_source: StationSource = "tomsk",
 ) -> dict[str, Any] | None:
-    """Execute a complete fetch -> calibrate -> extract -> atomic write -> optional webhook cycle.
+    """Execute a complete fetch -> validate -> extract -> atomic write -> optional webhook cycle.
 
-    Returns the written dataset dict, or None when skipped due to unchanged upstream checksum.
+    Returns the written 24h dataset, or None when skipped because the upstream image is unchanged.
+    Layout/date errors raise before anything is written. Stale or frozen data is written with
+    status "offline" and is never ingested; other datasets (even "offline" because of gaps or
+    saturation) are ingested incrementally from the full canvas. Raises WebhookError (after writing outputs and state)
+    when the webhook fails.
     """
     output_path = output_dir / output_filename
     state_path = output_dir / ".schumann_state.json"
-    station_profiles = profiles or DEFAULT_PROFILES
+    multi_day_path = output_dir / "latest_72h.json"
     active_extractor = extractor or SpectrogramExtractor()
 
     resolved_webhook_url = (
@@ -194,173 +209,89 @@ def run_pipeline(
 
     prior_state = load_fetch_state(state_path)
     webhook_already_ok = not resolved_webhook_url or prior_state.get("webhook_synced") == "true"
-    multi_day_path = output_dir / "latest_72h.json"
-
-    dataset: dict[str, Any] | None = None
-    chosen_fetch: FetchResult | None = None
 
     if input_image_path is not None:
         raw_bytes = input_image_path.read_bytes()
-        with Image.open(input_image_path) as img:
-            img.load()
-            rgb_img = img.convert("RGB")
-        chosen_fetch = FetchResult(
-            source=input_source,
+        fetch = FetchResult(
+            source=profile.source,
             url=str(input_image_path),
-            image=rgb_img,
+            image=decode_rgb_image(raw_bytes, str(input_image_path)),
             raw_bytes=raw_bytes,
             sha256=compute_sha256(raw_bytes),
-            fetched_at_utc=reference_utc or datetime.now().astimezone(),
-            unchanged=False,
-        )
-        dataset = active_extractor.extract(
-            chosen_fetch.image,
-            profile=station_profiles[input_source],
-            reference_utc=reference_utc,
+            fetched_at_utc=datetime.now(timezone.utc),
         )
     else:
-        active_fetcher = fetcher or SpectrogramFetcher(sleep_fn=sleep_fn)
-        primary_cfg = primary_fetch_config or StationFetchConfig.default_tomsk()
-        fallback_cfg = fallback_fetch_config or StationFetchConfig.default_cumiana()
+        fetch = (fetcher or SpectrogramFetcher(sleep_fn=sleep_fn)).fetch_station(
+            StationFetchConfig(source=profile.source, urls=profile.urls),
+            state_path=None if force else state_path,
+            output_path=output_path,
+        )
 
-        primary_offline_dataset: dict[str, Any] | None = None
-        primary_fetch_result: FetchResult | None = None
-
-        # Step 1: Attempt primary station (Tomsk)
+    now_utc = reference_utc or fetch.fetched_at_utc
+    max_staleness = timedelta(minutes=profile.max_staleness_minutes)
+    first_seen = now_utc
+    if prior_state.get("sha256") == fetch.sha256 and prior_state.get("sha256_first_seen_utc"):
         try:
-            primary_fetch_result = active_fetcher.fetch_station(
-                primary_cfg,
-                state_path=None if force else state_path,
-                output_path=output_path,
-            )
-            primary_needs_multiday = (
-                station_profiles[primary_fetch_result.source].canvas_total_hours
-                > station_profiles[primary_fetch_result.source].window_hours
-                and not multi_day_path.is_file()
-            )
-            if (
-                primary_fetch_result.unchanged
-                and not force
-                and webhook_already_ok
-                and not primary_needs_multiday
-            ):
-                logger.info(
-                    "Upstream '%s' image unchanged (sha256=%s); skipping extraction.",
-                    primary_fetch_result.source,
-                    primary_fetch_result.sha256[:12],
-                )
-                return None
-
-            candidate_dataset = active_extractor.extract(
-                primary_fetch_result.image,
-                profile=station_profiles[primary_fetch_result.source],
-                reference_utc=reference_utc or primary_fetch_result.fetched_at_utc,
-            )
-            if candidate_dataset["quality"]["status"] != "offline":
-                chosen_fetch = primary_fetch_result
-                dataset = candidate_dataset
-            else:
-                logger.warning(
-                    "Primary station '%s' extracted with status='offline' "
-                    "(missing_columns=%d, saturation_ratio=%.4f). Triggering fallback to '%s'.",
-                    primary_fetch_result.source,
-                    candidate_dataset["quality"]["missing_columns"],
-                    candidate_dataset["quality"]["saturation_ratio"],
-                    fallback_cfg.source,
-                )
-                primary_offline_dataset = candidate_dataset
-        except FetchError as primary_err:
+            first_seen = _parse_utc(prior_state["sha256_first_seen_utc"])
+        except ValueError:
             logger.warning(
-                "Primary station '%s' acquisition failed (%s). Triggering fallback to '%s'.",
-                primary_cfg.source,
-                primary_err,
-                fallback_cfg.source,
+                "Ignoring malformed sha256_first_seen_utc %r in state; restarting the clock.",
+                prior_state["sha256_first_seen_utc"],
             )
+    frozen = now_utc - first_seen > max_staleness
 
-        # Step 2: Attempt fallback station (Cumiana) if primary failed or reported offline
-        if dataset is None:
-            try:
-                fallback_fetch = active_fetcher.fetch_station(
-                    fallback_cfg,
-                    state_path=None if force else state_path,
-                    output_path=output_path,
-                )
-                if (
-                    fallback_fetch.unchanged
-                    and not force
-                    and webhook_already_ok
-                    and primary_offline_dataset is None
-                ):
-                    logger.info(
-                        "Fallback '%s' image unchanged (sha256=%s); skipping extraction.",
-                        fallback_fetch.source,
-                        fallback_fetch.sha256[:12],
-                    )
-                    return None
-
-                chosen_fetch = fallback_fetch
-                dataset = active_extractor.extract(
-                    fallback_fetch.image,
-                    profile=station_profiles[fallback_fetch.source],
-                    reference_utc=reference_utc or fallback_fetch.fetched_at_utc,
-                )
-            except FetchError as fallback_err:
-                if primary_offline_dataset is not None and primary_fetch_result is not None:
-                    logger.error(
-                        "Fallback station '%s' also failed (%s); persisting primary offline snapshot.",
-                        fallback_cfg.source,
-                        fallback_err,
-                    )
-                    chosen_fetch = primary_fetch_result
-                    dataset = primary_offline_dataset
-                else:
-                    raise FetchError(
-                        f"Unable to acquire spectrogram from primary or fallback station: {fallback_err}"
-                    ) from fallback_err
-
-    assert dataset is not None and chosen_fetch is not None
-
-    # Step 3: Atomically persist latest_24h.json (and latest_72h.json when multi-day canvas is available)
-    write_json_atomic(output_path, dataset, compact=True)
-    logger.info(
-        "Wrote %s atomically (source=%s, quality=%s, timestamps=%d, bins=%d)",
-        output_path,
-        dataset["source"],
-        dataset["quality"]["status"],
-        len(dataset["timestamps_utc"]),
-        len(dataset["frequency_axis_hz"]),
-    )
-
-    active_profile = station_profiles[chosen_fetch.source]
-    full_canvas_dataset: dict[str, Any] | None = None
-    multi_day_was_missing = not multi_day_path.is_file()
-    if (
-        active_profile.canvas_total_hours > active_profile.window_hours
-        and dataset["quality"]["status"] != "offline"
-    ):
-        full_canvas_dataset = active_extractor.extract(
-            chosen_fetch.image,
-            profile=active_profile,
-            reference_utc=reference_utc or chosen_fetch.fetched_at_utc,
-            extract_full_canvas=True,
-        )
-        write_json_atomic(multi_day_path, full_canvas_dataset, compact=True)
+    if fetch.unchanged and not force and webhook_already_ok and multi_day_path.is_file() and not frozen:
         logger.info(
-            "Wrote %s atomically (source=%s, timestamps=%d)",
-            multi_day_path,
-            full_canvas_dataset["source"],
-            len(full_canvas_dataset["timestamps_utc"]),
+            "Upstream '%s' image unchanged (sha256=%s, url=%s); skipping extraction.",
+            fetch.source,
+            fetch.sha256[:12],
+            fetch.url,
+        )
+        return None
+
+    # Extract both windows before writing anything, so a validation error leaves outputs untouched.
+    dataset = active_extractor.extract(fetch.image, profile=profile, reference_utc=now_utc)
+    full_canvas_dataset = active_extractor.extract(
+        fetch.image, profile=profile, reference_utc=now_utc, extract_full_canvas=True
+    )
+    if frozen:
+        logger.warning(
+            "Upstream image unchanged since %s (> %d min); publishing offline.",
+            prior_state.get("sha256_first_seen_utc"),
+            profile.max_staleness_minutes,
+        )
+        dataset["quality"]["status"] = "offline"
+        full_canvas_dataset["quality"]["status"] = "offline"
+
+    multi_day_was_missing = not multi_day_path.is_file()
+    for path, payload in ((output_path, dataset), (multi_day_path, full_canvas_dataset)):
+        write_json_atomic(path, payload, compact=True)
+        logger.info(
+            "Wrote %s atomically (source=%s, url=%s, quality=%s, timestamps=%d, last=%s)",
+            path,
+            payload["source"],
+            fetch.url,
+            payload["quality"]["status"],
+            len(payload["timestamps_utc"]),
+            payload["timestamps_utc"][-1],
         )
 
-    # Step 4: Deliver incremental (or full multi-day bootstrap) slice webhook if configured
-    webhook_synced = True
+    webhook_error: WebhookError | None = None
     last_ingested_ts = prior_state.get("last_ingested_timestamp_utc")
-    if resolved_webhook_url:
+    # Only stale or frozen data is withheld; gaps and saturation still leave real measurements.
+    data_end_utc = _parse_utc(full_canvas_dataset["timestamps_utc"][-1])
+    stale = frozen or now_utc - data_end_utc > max_staleness
+    webhook_attempted = False
+    if resolved_webhook_url and stale:
+        logger.warning("Data ends at %s (stale or frozen upstream); nothing ingested.", data_end_utc)
+    elif resolved_webhook_url:
         needs_full_backfill = (not last_ingested_ts) or force or multi_day_was_missing
-        if needs_full_backfill and full_canvas_dataset is not None:
-            slice_payload = full_canvas_dataset
-        else:
-            slice_payload = build_incremental_slice(dataset, last_ingested_ts)
+        slice_payload = (
+            full_canvas_dataset
+            if needs_full_backfill
+            else build_incremental_slice(full_canvas_dataset, last_ingested_ts)
+        )
+        webhook_attempted = True
         try:
             post_ingest_webhook(
                 webhook_url=resolved_webhook_url,
@@ -370,21 +301,29 @@ def run_pipeline(
                 transport=webhook_transport,
             )
             last_ingested_ts = slice_payload["timestamps_utc"][-1]
-        except Exception as exc:
-            webhook_synced = False
+        except WebhookError as exc:
+            webhook_error = exc
             logger.error("Webhook delivery failed (local JSON already updated): %s", exc)
 
-    # Step 5: Persist checksum state atomically
     new_state: dict[str, Any] = {
-        "source": chosen_fetch.source,
-        "sha256": chosen_fetch.sha256,
+        "source": fetch.source,
+        "url": fetch.url,
+        "sha256": fetch.sha256,
+        "sha256_first_seen_utc": first_seen.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "updated_at_utc": dataset["generated_at_utc"],
-        "webhook_synced": "true" if webhook_synced else "false",
+        "last_data_end_utc": full_canvas_dataset["timestamps_utc"][-1],
+        "webhook_synced": (
+            ("false" if webhook_error else "true")
+            if webhook_attempted
+            else prior_state.get("webhook_synced", "true")
+        ),
     }
     if last_ingested_ts:
         new_state["last_ingested_timestamp_utc"] = last_ingested_ts
     write_json_atomic(state_path, new_state, compact=True)
 
+    if webhook_error is not None:
+        raise webhook_error
     return dataset
 
 
@@ -422,10 +361,10 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         help="Optional local spectrogram image path for offline extraction.",
     )
     parser.add_argument(
-        "--source",
-        choices=("tomsk", "cumiana"),
-        default="tomsk",
-        help="Station profile to apply when --input-image is provided.",
+        "--profile",
+        type=Path,
+        default=Path(os.getenv("STATION_PROFILE", str(DEFAULT_PROFILE_PATH))),
+        help="Station profile TOML (default: profiles/tomsk-sos70.toml).",
     )
     return parser
 
@@ -444,23 +383,27 @@ def main(argv: list[str] | None = None) -> int:
     timeout_sec = float(os.getenv("HTTP_TIMEOUT_SECONDS", "15.0"))
     max_retries = int(os.getenv("HTTP_MAX_RETRIES", "3"))
 
-    fetcher = SpectrogramFetcher(timeout_seconds=timeout_sec, max_retries=max_retries)
+    fetcher = SpectrogramFetcher(
+        timeout_seconds=timeout_sec,
+        max_retries=max_retries,
+        user_agent=os.getenv("USER_AGENT", "").strip() or DEFAULT_USER_AGENT,
+    )
     calibrator = ColorbarCalibrator(color_space=color_space)
     extractor = SpectrogramExtractor(calibrator=calibrator)
 
     try:
         run_pipeline(
             output_dir=args.output_dir,
+            profile=load_profile(args.profile),
             output_filename=args.output_filename,
             fetcher=fetcher,
             extractor=extractor,
             force=args.force,
             input_image_path=args.input_image,
-            input_source=args.source,
         )
         return 0
     except Exception as exc:
-        logger.error("Pipeline execution failed: %s", exc)
+        logger.exception("Pipeline execution failed: %s", exc)
         return 1
 
 

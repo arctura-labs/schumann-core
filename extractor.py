@@ -1,18 +1,20 @@
-"""Coordinate & UTC time mapping, harmonic extraction, and quality assessment."""
+"""Image-anchored UTC time mapping, layout validation, harmonic extraction, and quality assessment."""
 
 from __future__ import annotations
 
-import os
+import tomllib
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
+from pathlib import Path
 from typing import Any, Literal
+from zoneinfo import ZoneInfo
 
 import numpy as np
 from numpy.typing import NDArray
 from PIL import Image
 
-from calibrator import BoundingBox, ColorbarCalibrator, INTENSITY_MAX, INTENSITY_MIN
-from fetcher import StationSource
+from calibrator import BoundingBox, ColorbarCalibrator, INTENSITY_MAX, INTENSITY_MIN, rgb_to_cielab
+from fetcher import MAX_IMAGE_PIXELS, StationSource
 
 SCHEMA_VERSION: str = "1.0.0"
 QualityStatus = Literal["ok", "degraded", "offline"]
@@ -25,114 +27,99 @@ HARMONIC_MODES: tuple[tuple[str, float], ...] = (
     ("33.8", 33.8),
 )
 
+PROFILES_DIR: Path = Path(__file__).resolve().parent / "profiles"
+DEFAULT_PROFILE_PATH: Path = PROFILES_DIR / "tomsk-sos70.toml"
+
+# Data ending this far after the reference clock means the canvas has not rolled over yet.
+FUTURE_TOLERANCE = timedelta(minutes=10)
+FRAME_WHITE_MIN: int = 200
+FRAME_MIN_WHITE_FRACTION: float = 0.9
+GLYPH_INK_MIN: int = 128
+GLYPH_MAX_MISMATCH: int = 1
+
+
+class LayoutError(ValueError):
+    """The image does not match the declared station layout; nothing may be written."""
+
+
+class StaleSourceError(ValueError):
+    """The image dates do not match the expected canvas (stale mirror or wrong clock)."""
+
 
 @dataclass(frozen=True, slots=True)
 class StationProfile:
-    """Geometric and temporal configuration for an upstream spectrogram layout."""
+    """Declarative geometry and time axis of one upstream spectrogram layout (see profiles/*.toml).
+
+    Time axis model: the canvas holds `days` whole calendar days of `profile.timezone`, each
+    `day_width_px` wide, the last one being today (or yesterday before the canvas rolls over),
+    and every day has a date label read with `glyphs` / `date_label_format`. Station-specific
+    values (zone, days, frequency range/orientation, label position and format) live only in
+    the profile. A canvas anchored differently (e.g. a datetime header on a sub-day canvas)
+    needs a new anchor mode, not a new constant here.
+    """
 
     source: StationSource
+    urls: tuple[str, ...]
+    timezone: str
     station_timezone_original: str
-    tz_offset_hours: int
-    reference_size: tuple[int, int]  # (width, height) in pixels
-    plot_bbox: BoundingBox  # (left, top, right, bottom) at reference_size
-    colorbar_bbox: BoundingBox  # (left, top, right, bottom) at reference_size
+    reference_size: tuple[int, int]  # exact (width, height); other sizes are rejected
+    plot_bbox: BoundingBox
+    colorbar_bbox: BoundingBox
+    days: int
+    day_width_px: int
+    minutes_per_px: int
+    date_label_bbox: BoundingBox
+    date_label_format: str  # strptime format of each label, e.g. "%d.%m.%Y"
+    glyphs: dict[str, tuple[str, ...]]
+    frame_lines: tuple[BoundingBox, ...]
+    ignore_rects: tuple[BoundingBox, ...] = ()
+    max_staleness_minutes: int = 180
+    trailing_partial_px: int = 0
+    colorbar_trim_px: int = 0
+    # A column has no data when >= blackout_column_fraction of its pixels have max channel <= blackout_rgb_max.
+    blackout_rgb_max: int = 8
+    blackout_column_fraction: float = 0.95
+    date_label_gap_px: int = 10  # wider ink gaps start a new label
+    palette_bottom_max_lstar: float = 10.0
+    palette_top_min_lstar: float = 90.0
     zero_hz_at_top: bool = False
     freq_min_hz: float = 0.0
     freq_max_hz: float = 40.0
     freq_step_hz: float = 0.1
     window_hours: float = 24.0
-    canvas_total_hours: float = 24.0
-    time_step_minutes: int = 5
     harmonic_half_band_hz: float = 0.3
 
-    def scaled_bboxes(self, image_size: tuple[int, int]) -> tuple[BoundingBox, BoundingBox]:
-        """Scale plot and colorbar bounding boxes proportionally to actual image dimensions."""
-        plot = _parse_env_bbox(f"{self.source.upper()}_PLOT_BBOX") or _scale_bbox(
-            self.plot_bbox, self.reference_size, image_size
+
+def load_profile(path: Path) -> StationProfile:
+    """Load a station profile from TOML; unknown or missing keys raise instead of being guessed."""
+    with path.open("rb") as handle:
+        data = tomllib.load(handle)
+    for key in ("urls", "reference_size", "plot_bbox", "colorbar_bbox", "date_label_bbox"):
+        data[key] = tuple(data[key])
+    for key in ("frame_lines", "ignore_rects"):
+        data[key] = tuple(tuple(rect) for rect in data.get(key, ()))
+    data["glyphs"] = {char: tuple(rows) for char, rows in data["glyphs"].items()}
+    profile = StationProfile(**data)
+    if profile.source not in ("tomsk", "cumiana"):
+        raise ValueError(f"Unsupported source in {path}: {profile.source}")
+    ZoneInfo(profile.timezone)  # fail fast on an unknown zone name
+    if not profile.urls or any(not url.startswith("https://") for url in profile.urls):
+        raise ValueError(f"Profile {path} URLs must all be HTTPS: {profile.urls}")
+    width, height = profile.reference_size
+    if not (0 < width * height <= MAX_IMAGE_PIXELS):
+        raise ValueError(f"Profile {path} reference_size {profile.reference_size} out of range")
+    boxes = (profile.plot_bbox, profile.colorbar_bbox, profile.date_label_bbox, *profile.frame_lines, *profile.ignore_rects)
+    for left, top, right, bottom in boxes:
+        if not (0 <= left < right <= width and 0 <= top < bottom <= height):
+            raise ValueError(f"Profile {path} box {(left, top, right, bottom)} is outside {profile.reference_size}")
+    # A day is 24 h of columns, optionally plus one trailing 24:00 column (dropped on extraction).
+    day_minutes = {profile.day_width_px * profile.minutes_per_px, (profile.day_width_px - 1) * profile.minutes_per_px}
+    if profile.days < 1 or profile.minutes_per_px < 1 or 24 * 60 not in day_minutes:
+        raise ValueError(
+            f"Profile {path} time axis is incoherent: {profile.days} day(s) of {profile.day_width_px} px "
+            f"at {profile.minutes_per_px} min/px"
         )
-        colorbar = _parse_env_bbox(f"{self.source.upper()}_COLORBAR_BBOX") or _scale_bbox(
-            self.colorbar_bbox, self.reference_size, image_size
-        )
-        return plot, colorbar
-
-
-def _parse_env_bbox(env_var: str) -> BoundingBox | None:
-    raw = os.getenv(env_var, "").strip()
-    if not raw:
-        return None
-    parts = [int(p.strip()) for p in raw.split(",")]
-    if len(parts) != 4:
-        raise ValueError(f"{env_var} must contain 4 comma-separated integers: left,top,right,bottom")
-    return parts[0], parts[1], parts[2], parts[3]
-
-
-def _scale_bbox(
-    bbox: BoundingBox,
-    ref_size: tuple[int, int],
-    actual_size: tuple[int, int],
-) -> BoundingBox:
-    if actual_size == ref_size:
-        return bbox
-    ref_w, ref_h = ref_size
-    act_w, act_h = actual_size
-    sx = act_w / float(ref_w)
-    sy = act_h / float(ref_h)
-    left = max(0, min(act_w - 2, int(round(bbox[0] * sx))))
-    top = max(0, min(act_h - 2, int(round(bbox[1] * sy))))
-    right = max(left + 1, min(act_w, int(round(bbox[2] * sx))))
-    bottom = max(top + 1, min(act_h, int(round(bbox[3] * sy))))
-    return left, top, right, bottom
-
-
-TOMSK_PROFILE = StationProfile(
-    source="tomsk",
-    station_timezone_original="UTC+7",
-    tz_offset_hours=7,
-    reference_size=(1540, 460),
-    plot_bbox=(60, 30, 1500, 430),
-    colorbar_bbox=(1512, 116, 1528, 422),
-    zero_hz_at_top=True,
-    window_hours=24.0,
-    canvas_total_hours=72.0,
-)
-
-CUMIANA_PROFILE = StationProfile(
-    source="cumiana",
-    station_timezone_original="UTC+0",
-    tz_offset_hours=0,
-    reference_size=(960, 480),
-    plot_bbox=(60, 40, 860, 440),
-    colorbar_bbox=(890, 40, 920, 440),
-    zero_hz_at_top=False,
-)
-
-DEFAULT_PROFILES: dict[StationSource, StationProfile] = {
-    "tomsk": TOMSK_PROFILE,
-    "cumiana": CUMIANA_PROFILE,
-}
-
-
-def station_time_to_utc(station_dt: datetime, tz_offset_hours: int) -> datetime:
-    """Convert a station-local timestamp (or aware datetime) into strict UTC."""
-    station_tz = timezone(timedelta(hours=tz_offset_hours))
-    if station_dt.tzinfo is None:
-        aware_station_dt = station_dt.replace(tzinfo=station_tz)
-    else:
-        aware_station_dt = station_dt
-    return aware_station_dt.astimezone(timezone.utc)
-
-
-def tomsk_to_utc(tomsk_dt: datetime) -> datetime:
-    """Convert a Tomsk station timestamp (UTC+7) immediately into UTC."""
-    return station_time_to_utc(tomsk_dt, tz_offset_hours=7)
-
-
-def floor_station_time(dt: datetime, step_minutes: int) -> datetime:
-    """Floor a datetime to the nearest multiple of step_minutes."""
-    if step_minutes <= 1:
-        return dt.replace(second=0, microsecond=0)
-    floored_minute = (dt.minute // step_minutes) * step_minutes
-    return dt.replace(minute=floored_minute, second=0, microsecond=0)
+    return profile
 
 
 def format_utc_iso8601(dt: datetime) -> str:
@@ -141,16 +128,74 @@ def format_utc_iso8601(dt: datetime) -> str:
     return utc_dt.replace(microsecond=0).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def _resample_2d_crisp(
-    grid: NDArray[np.float32],
-    y_coords: NDArray[np.float32],
-    x_coords: NDArray[np.float32],
-) -> NDArray[np.float32]:
-    """Sample a 2D array (H, W) onto (len(x_coords), len(y_coords)) preserving sharp spectral features."""
-    height, width = grid.shape
-    yi = np.clip(np.rint(y_coords).astype(np.int32), 0, height - 1)
-    xi = np.clip(np.rint(x_coords).astype(np.int32), 0, width - 1)
-    return grid[np.ix_(yi, xi)].T
+def _ignore_mask(profile: StationProfile) -> NDArray[np.bool_]:
+    width, height = profile.reference_size
+    mask = np.zeros((height, width), dtype=bool)
+    for left, top, right, bottom in profile.ignore_rects:
+        mask[top:bottom, left:right] = True
+    return mask
+
+
+def validate_layout(rgb: NDArray[np.uint8], profile: StationProfile) -> None:
+    """Fail loudly unless size and white frame lines match the profile exactly (no rescaling)."""
+    height, width = rgb.shape[:2]
+    if (width, height) != tuple(profile.reference_size):
+        raise LayoutError(f"Image size {(width, height)} != declared {tuple(profile.reference_size)}")
+    mask = _ignore_mask(profile)
+    white = rgb.min(axis=-1) >= FRAME_WHITE_MIN
+    for left, top, right, bottom in profile.frame_lines:
+        keep = ~mask[top:bottom, left:right]
+        fraction = float(white[top:bottom, left:right][keep].mean()) if keep.any() else 0.0
+        if fraction < FRAME_MIN_WHITE_FRACTION:
+            raise LayoutError(
+                f"Frame line {(left, top, right, bottom)} is only {fraction:.0%} white; layout changed"
+            )
+
+
+def read_date_labels(rgb: NDArray[np.uint8], profile: StationProfile) -> list[date]:
+    """Read the per-day date labels by pixel-font template matching and the profile's format."""
+    left, top, right, bottom = profile.date_label_bbox
+    ink = rgb[top:bottom, left:right].mean(axis=-1) >= GLYPH_INK_MIN
+    edges = np.diff(np.concatenate(([0], ink.any(axis=0).astype(np.int8), [0])))
+    starts, ends = np.where(edges == 1)[0], np.where(edges == -1)[0]
+    templates = {char: np.array([[c == "#" for c in row] for row in rows]) for char, rows in profile.glyphs.items()}
+
+    labels: list[str] = []
+    previous_end: int | None = None
+    for start, end in zip(starts, ends, strict=True):
+        glyph = ink[:, start:end]
+        best_char, best_cost, tie = "", GLYPH_MAX_MISMATCH + 1, False
+        for char, template in templates.items():
+            if template.shape != glyph.shape:
+                continue
+            cost = int(np.count_nonzero(template != glyph))
+            if cost < best_cost:
+                best_char, best_cost, tie = char, cost, False
+            elif cost == best_cost:
+                tie = True
+        if not best_char or tie:
+            raise LayoutError(f"Unrecognised date label glyph at x={left + int(start)}")
+        if previous_end is None or start - previous_end > profile.date_label_gap_px:
+            labels.append("")
+        labels[-1] += best_char
+        previous_end = int(end)
+
+    if len(labels) != profile.days:
+        raise LayoutError(f"Expected {profile.days} date labels, read {labels}")
+    try:
+        return [datetime.strptime(label, profile.date_label_format).date() for label in labels]
+    except ValueError as exc:
+        raise LayoutError(f"Unparseable date labels {labels}: {exc}") from exc
+
+
+def validate_palette(calibration_rgb: NDArray[np.float32], profile: StationProfile) -> None:
+    """The legend ends must have the lightness declared in the profile (dark bottom, light top)."""
+    l_bottom, l_top = rgb_to_cielab(calibration_rgb[[0, -1]])[:, 0]
+    if not (l_bottom < profile.palette_bottom_max_lstar and l_top > profile.palette_top_min_lstar):
+        raise LayoutError(
+            f"Colorbar ends L*=({l_bottom:.1f}, {l_top:.1f}) do not match the profile "
+            f"(< {profile.palette_bottom_max_lstar}, > {profile.palette_top_min_lstar})"
+        )
 
 
 class SpectrogramExtractor:
@@ -159,8 +204,6 @@ class SpectrogramExtractor:
     def __init__(
         self,
         calibrator: ColorbarCalibrator | None = None,
-        blackout_rgb_max: int = 8,
-        blackout_column_fraction: float = 0.95,
         whiteout_rgb_min: int = 248,
         saturation_intensity_threshold: int = 995,
         degraded_saturation_threshold: float = 0.25,
@@ -168,8 +211,6 @@ class SpectrogramExtractor:
         offline_missing_ratio: float = 0.50,
     ) -> None:
         self.calibrator = calibrator or ColorbarCalibrator(color_space="cielab")
-        self.blackout_rgb_max = blackout_rgb_max
-        self.blackout_column_fraction = blackout_column_fraction
         self.whiteout_rgb_min = whiteout_rgb_min
         self.saturation_intensity_threshold = saturation_intensity_threshold
         self.degraded_saturation_threshold = degraded_saturation_threshold
@@ -179,235 +220,136 @@ class SpectrogramExtractor:
     def extract(
         self,
         image: Image.Image,
-        profile: StationProfile | None = None,
-        station_end_time: datetime | None = None,
+        profile: StationProfile,
         reference_utc: datetime | None = None,
         generated_at_utc: datetime | None = None,
         extract_full_canvas: bool = False,
     ) -> dict[str, Any]:
-        """Run full calibration, coordinate/time mapping, harmonic slicing, and quality checks."""
-        active_profile = profile or TOMSK_PROFILE
-        env_step = int(os.getenv("TIME_STEP_MINUTES", "0") or "0")
-        step_minutes = env_step if env_step > 0 else active_profile.time_step_minutes
-        rgb_img = image.convert("RGB") if image.mode != "RGB" else image
-        plot_bbox, colorbar_bbox = active_profile.scaled_bboxes(rgb_img.size)
+        """Validate the layout, anchor every column to an absolute time, and extract the dataset.
 
-        left, top, right, bottom = plot_bbox
-        width, height = rgb_img.size
-        if not (0 <= left < right <= width and 0 <= top < bottom <= height):
-            raise ValueError(f"Invalid plot_bbox {plot_bbox} for image size {(width, height)}")
+        Raises LayoutError / StaleSourceError instead of guessing. Data older than
+        profile.max_staleness_minutes yields quality.status == "offline".
+        """
+        rgb_img = image.convert("RGB")
+        rgb = np.asarray(rgb_img, dtype=np.uint8)
+        validate_layout(rgb, profile)
 
-        # 1. Calibrate palette dynamically from the vertical legend bar
-        calibration = self.calibrator.calibrate_from_image(rgb_img, colorbar_bbox)
+        cb_left, cb_top, cb_right, cb_bottom = profile.colorbar_bbox
+        trim = profile.colorbar_trim_px
+        calibration = self.calibrator.calibrate_from_image(
+            rgb_img, (cb_left, cb_top + trim, cb_right, cb_bottom - trim)
+        )
+        validate_palette(calibration.palette_rgb, profile)
 
-        # 2. Resolve station end time and convert immediately to UTC
-        now_utc = reference_utc or datetime.now(timezone.utc)
-        station_tz = timezone(timedelta(hours=active_profile.tz_offset_hours))
-        if station_end_time is not None:
-            end_utc = station_time_to_utc(station_end_time, active_profile.tz_offset_hours)
-            floored_station_dt = end_utc.astimezone(station_tz)
-        else:
-            local_station_now = now_utc.astimezone(station_tz)
-            floored_station_dt = floor_station_time(local_station_now, step_minutes)
-            end_utc = station_time_to_utc(floored_station_dt, active_profile.tz_offset_hours)
-
-        gen_utc = generated_at_utc or reference_utc or end_utc
-
-        # 3. Crop Cartesian plot area; slice active 24h (or full rendered multi-day) window
-        full_plot_rgb = np.asarray(rgb_img.crop(plot_bbox), dtype=np.uint8)
-        if active_profile.zero_hz_at_top:
-            full_plot_rgb = full_plot_rgb[::-1, :, :]
-
-        full_h, full_w, _ = full_plot_rgb.shape
-        if full_h < 2 or full_w < 2:
-            raise ValueError(f"Plot crop too small for extraction: {(full_w, full_h)}")
-
-        effective_window_hours = active_profile.window_hours
-        if active_profile.canvas_total_hours > active_profile.window_hours:
-            prior_days_hours = active_profile.canvas_total_hours - 24.0
-            hours_into_station_day = (
-                floored_station_dt.hour
-                + (floored_station_dt.minute / 60.0)
-                + (floored_station_dt.second / 3600.0)
-            )
-            end_frac = min(
-                1.0,
-                (prior_days_hours + hours_into_station_day) / active_profile.canvas_total_hours,
-            )
-            col_end = max(2, min(full_w, int(round(end_frac * full_w))))
-
-            # Compensate for normal upstream observatory publishing lag (up to 45 minutes)
-            max_lag_px = max(1, int(round((0.75 / active_profile.canvas_total_hours) * full_w)))
-            probe_start = max(0, col_end - max_lag_px)
-            probe_non_black = (
-                np.mean(
-                    np.max(full_plot_rgb[:, probe_start:col_end, :], axis=-1)
-                    <= self.blackout_rgb_max,
-                    axis=0,
-                )
-                < self.blackout_column_fraction
-            )
-            active_offsets = np.where(probe_non_black)[0]
-            if active_offsets.size > 0:
-                actual_end = probe_start + int(active_offsets[-1]) + 1
-                lag_px = col_end - actual_end
-                if lag_px > 0 and station_end_time is None:
-                    minutes_per_px = (active_profile.canvas_total_hours * 60.0) / float(full_w)
-                    lag_steps = int(round((lag_px * minutes_per_px) / step_minutes))
-                    end_utc -= timedelta(minutes=lag_steps * step_minutes)
-                col_end = max(2, actual_end)
-
-            if extract_full_canvas:
-                col_start = 0
-                effective_window_hours = (col_end / float(full_w)) * active_profile.canvas_total_hours
-            else:
-                window_px = max(
-                    2,
-                    int(
-                        round(
-                            (active_profile.window_hours / active_profile.canvas_total_hours)
-                            * full_w
-                        )
-                    ),
-                )
-                col_start = max(0, col_end - window_px)
-            plot_rgb = full_plot_rgb[:, col_start:col_end, :]
-        else:
-            plot_rgb = full_plot_rgb
-
+        left, top, right, bottom = profile.plot_bbox
+        plot_rgb = rgb[top:bottom, left:right]
+        plot_masked = _ignore_mask(profile)[top:bottom, left:right]
         plot_h, plot_w, _ = plot_rgb.shape
 
-        # 4. Detect blackouts (downtime) and full-white saturation on raw pixels
-        pixel_max_channel = np.max(plot_rgb, axis=-1)
-        pixel_min_channel = np.min(plot_rgb, axis=-1)
-        raw_blackout_cols = (
-            np.mean(pixel_max_channel <= self.blackout_rgb_max, axis=0)
-            >= self.blackout_column_fraction
-        )
-        raw_whiteout_mask = pixel_min_channel >= self.whiteout_rgb_min
+        # 1. Columns: day index and minute of day; the 24:00 column duplicates the next 00:00.
+        cols = np.arange(plot_w)
+        col_day = cols // profile.day_width_px
+        col_minute = (cols % profile.day_width_px) * profile.minutes_per_px
+        valid_col = (col_minute < 24 * 60) & (col_day < profile.days)
 
-        # 5. Map plot pixels to calibrated [0..1000] intensities
-        raw_intensities = self.calibrator.map_pixels(plot_rgb, calibration).astype(np.float32)
-        raw_intensities[raw_whiteout_mask] = float(INTENSITY_MAX)
-        raw_intensities[:, raw_blackout_cols] = float(INTENSITY_MIN)
+        # 2. Data presence per column, ignoring overlays such as the station logo.
+        unmasked = (~plot_masked).sum(axis=0)
+        black = (plot_rgb.max(axis=-1) <= profile.blackout_rgb_max) & ~plot_masked
+        black_fraction = black.sum(axis=0) / np.maximum(unmasked, 1)
+        has_data = (black_fraction < profile.blackout_column_fraction) & valid_col & (unmasked > 0)
+        data_cols = np.flatnonzero(has_data)
+        if data_cols.size <= profile.trailing_partial_px:
+            raise StaleSourceError("No data columns found in the spectrogram")
+        # The newest columns are partially drawn / JPEG-blurred into the black future area.
+        end_col = int(data_cols[-1 - profile.trailing_partial_px]) if profile.trailing_partial_px else int(data_cols[-1])
 
-        # 5b. Drop trailing, partially drawn edge columns (the observatory is still painting the
-        # newest column, which shows only a faint fraction of its real energy).
-        trimmed_px = 0
-        if active_profile.canvas_total_hours > active_profile.window_hours:
-            col_energy = raw_intensities.mean(axis=0)
-            for _ in range(3):
-                n_cols = raw_intensities.shape[1]
-                if n_cols < 20:
-                    break
-                reference = col_energy[max(0, n_cols - 13) : n_cols - 1]
-                reference = reference[reference > 0]
-                if reference.size < 4:
-                    break
-                if col_energy[n_cols - 1] < 0.45 * float(np.median(reference)):
-                    raw_intensities = raw_intensities[:, :-1]
-                    raw_blackout_cols = raw_blackout_cols[:-1]
-                    raw_whiteout_mask = raw_whiteout_mask[:, :-1]
-                    col_energy = col_energy[:-1]
-                    trimmed_px += 1
-                else:
-                    break
-            if trimmed_px > 0 and station_end_time is None:
-                minutes_per_px_trim = (active_profile.canvas_total_hours * 60.0) / float(full_w)
-                trim_steps = max(
-                    1, int(round((trimmed_px * minutes_per_px_trim) / step_minutes))
-                )
-                end_utc -= timedelta(minutes=trim_steps * step_minutes)
-            plot_w = raw_intensities.shape[1]
+        # 3. Anchor the axis on the image: day 1 is today-(days-1) in the station zone,
+        # or one day earlier when the canvas has not rolled over yet; labels must agree.
+        tz = ZoneInfo(profile.timezone)
+        now_utc = reference_utc or datetime.now(timezone.utc)
+        local_today = now_utc.astimezone(tz).date()
+        today_day1 = local_today - timedelta(days=profile.days - 1)
 
-        # 6. Build frequency axis (0 Hz at bottom -> 40 Hz at top in canonical contract)
-        num_freq_bins = (
-            int(
-                round(
-                    (active_profile.freq_max_hz - active_profile.freq_min_hz)
-                    / active_profile.freq_step_hz
-                )
+        def col_time(day_one: date, col: int) -> datetime:
+            midnight = datetime.combine(day_one, time(0), tzinfo=tz)
+            return midnight + timedelta(days=int(col_day[col]), minutes=int(col_minute[col]))
+
+        not_rolled_over = col_time(today_day1, end_col) > now_utc + FUTURE_TOLERANCE
+        day1 = today_day1 - timedelta(days=1) if not_rolled_over else today_day1
+        labels = read_date_labels(rgb, profile)
+        if labels != [day1 + timedelta(days=i) for i in range(profile.days)]:
+
+            def span(first: date) -> str:
+                return f"{first.isoformat()}..{(first + timedelta(days=profile.days - 1)).isoformat()}"
+
+            raise StaleSourceError(
+                f"Image date labels {span(labels[0])} do not match today's canvas {span(today_day1)}"
+                f"{' (or ' + span(day1) + ' before rollover, as the data end implies)' if not_rolled_over else ''}"
+                f" at {format_utc_iso8601(now_utc)}"
             )
-            + 1
+
+        col_utc = [col_time(day1, c).astimezone(timezone.utc) if valid_col[c] else None for c in range(plot_w)]
+        end_utc = col_time(day1, end_col).astimezone(timezone.utc)
+        stale = now_utc - end_utc > timedelta(minutes=profile.max_staleness_minutes)
+
+        # 4. Window columns (oldest -> newest), up to the data end.
+        window_start = None if extract_full_canvas else end_utc - timedelta(hours=profile.window_hours)
+        window_cols = np.array(
+            [
+                c
+                for c in range(end_col + 1)
+                if col_utc[c] is not None and (window_start is None or col_utc[c] >= window_start)
+            ],
+            dtype=np.intp,
         )
-        freq_axis_arr = np.linspace(
-            active_profile.freq_min_hz,
-            active_profile.freq_max_hz,
-            num=num_freq_bins,
-            dtype=np.float64,
+        data_window_cols = window_cols[has_data[window_cols]]
+        missing_columns = int(window_cols.size - data_window_cols.size)
+
+        # 5. Map pixels to calibrated intensities; masked overlay cells carry no data (0).
+        sub_rgb = plot_rgb[:, data_window_cols, :]
+        sub_masked = plot_masked[:, data_window_cols]
+        intensities = self.calibrator.map_pixels(sub_rgb, calibration).astype(np.int16)
+        whiteout = (sub_rgb.min(axis=-1) >= self.whiteout_rgb_min) & ~sub_masked
+        intensities[whiteout] = INTENSITY_MAX
+        intensities[sub_masked] = INTENSITY_MIN
+
+        # 6. Frequency bins (contract: freq_min -> freq_max) to image rows.
+        num_freq_bins = int(round((profile.freq_max_hz - profile.freq_min_hz) / profile.freq_step_hz)) + 1
+        freq_axis = np.linspace(profile.freq_min_hz, profile.freq_max_hz, num=num_freq_bins)
+        frac = (freq_axis - profile.freq_min_hz) / (profile.freq_max_hz - profile.freq_min_hz)
+        if not profile.zero_hz_at_top:
+            frac = 1.0 - frac
+        rows = np.clip(np.rint(frac * plot_h).astype(np.int32), 0, plot_h - 1)
+
+        grid = intensities[rows, :].T  # (time, freq)
+        saturated = ((whiteout[rows, :].T) | (grid >= self.saturation_intensity_threshold)) & ~sub_masked[rows, :].T
+        unmasked_cells = ~sub_masked[rows, :].T
+        saturation_ratio = (
+            round(float(saturated.sum() / unmasked_cells.sum()), 4) if unmasked_cells.any() else 0.0
         )
-        frequency_axis_hz = [round(float(f), 2) for f in freq_axis_arr]
-
-        # Row 0 is freq_max_hz (top), row (plot_h - 1) is freq_min_hz (bottom)
-        freq_span = active_profile.freq_max_hz - active_profile.freq_min_hz
-        y_coords = (
-            (1.0 - ((freq_axis_arr - active_profile.freq_min_hz) / freq_span)) * (plot_h - 1)
-        ).astype(np.float32)
-
-        total_minutes = max(step_minutes, int(round(effective_window_hours * 60.0)))
-        num_time_steps = (total_minutes // step_minutes) + 1
-        start_utc = end_utc - timedelta(minutes=(num_time_steps - 1) * step_minutes)
-        step_delta = timedelta(minutes=step_minutes)
-
-        timestamps_utc = [
-            format_utc_iso8601(start_utc + (i * step_delta)) for i in range(num_time_steps)
-        ]
-
-        x_coords = np.linspace(0.0, float(plot_w - 1), num=num_time_steps, dtype=np.float32)
-
-        # 7. Sample intensities and saturation masks onto (num_time_steps, num_freq_bins) crisply
-        resampled_float = _resample_2d_crisp(raw_intensities, y_coords, x_coords)
-        intensities_grid = np.clip(
-            np.rint(resampled_float), INTENSITY_MIN, INTENSITY_MAX
-        ).astype(np.int16)
-
-        nearest_raw_col = np.clip(np.rint(x_coords).astype(np.int32), 0, plot_w - 1)
-        sampled_blackout = raw_blackout_cols[nearest_raw_col]
-        intensities_grid[sampled_blackout, :] = INTENSITY_MIN
-
-        whiteout_resampled = _resample_2d_crisp(
-            raw_whiteout_mask.astype(np.float32), y_coords, x_coords
-        )
-        saturated_cells = (whiteout_resampled >= 0.5) | (
-            intensities_grid >= self.saturation_intensity_threshold
-        )
-
-        # 8. Quality assessment
-        missing_columns = int(np.sum(sampled_blackout))
-        active_mask = ~sampled_blackout
-        if np.any(active_mask):
-            saturation_ratio = round(float(np.mean(saturated_cells[active_mask, :])), 4)
-        else:
-            saturation_ratio = 0.0
 
         status = self._classify_quality(
-            sampled_blackout=sampled_blackout,
+            total_columns=int(window_cols.size),
             missing_columns=missing_columns,
             saturation_ratio=saturation_ratio,
-            time_step_minutes=step_minutes,
+            stale=stale,
         )
 
-        # 9. Pre-extract harmonic mode series aligned 1:1 with timestamps_utc
         harmonics: dict[str, list[int]] = {}
         for mode_label, center_hz in HARMONIC_MODES:
-            band_indices = np.where(
-                np.abs(freq_axis_arr - center_hz) <= active_profile.harmonic_half_band_hz + 1e-6
-            )[0]
-            if band_indices.size == 0:
-                nearest_bin = int(np.argmin(np.abs(freq_axis_arr - center_hz)))
-                band_series = intensities_grid[:, nearest_bin]
-            else:
-                band_series = np.max(intensities_grid[:, band_indices], axis=1)
-            harmonics[mode_label] = [int(v) for v in band_series]
+            band = np.where(np.abs(freq_axis - center_hz) <= profile.harmonic_half_band_hz + 1e-6)[0]
+            if band.size == 0:
+                band = np.array([int(np.argmin(np.abs(freq_axis - center_hz)))])
+            harmonics[mode_label] = [int(v) for v in np.max(grid[:, band], axis=1)]
 
         dataset: dict[str, Any] = {
             "schema_version": SCHEMA_VERSION,
-            "source": active_profile.source,
-            "station_timezone_original": active_profile.station_timezone_original,
-            "generated_at_utc": format_utc_iso8601(gen_utc),
-            "frequency_axis_hz": frequency_axis_hz,
-            "timestamps_utc": timestamps_utc,
-            "intensities": intensities_grid.tolist(),
+            "source": profile.source,
+            "station_timezone_original": profile.station_timezone_original,
+            "generated_at_utc": format_utc_iso8601(generated_at_utc or now_utc),
+            "frequency_axis_hz": [round(float(f), 2) for f in freq_axis],
+            "timestamps_utc": [format_utc_iso8601(col_utc[c]) for c in data_window_cols],  # type: ignore[arg-type]
+            "intensities": grid.tolist(),
             "harmonics": harmonics,
             "quality": {
                 "status": status,
@@ -420,34 +362,18 @@ class SpectrogramExtractor:
 
     def _classify_quality(
         self,
-        sampled_blackout: NDArray[np.bool_],
+        total_columns: int,
         missing_columns: int,
         saturation_ratio: float,
-        time_step_minutes: int,
+        stale: bool,
     ) -> QualityStatus:
-        total_columns = int(sampled_blackout.shape[0])
-        if total_columns == 0:
+        if stale or total_columns == 0:
             return "offline"
-
         missing_ratio = missing_columns / float(total_columns)
-
-        # Trailing 2-hour blackout check indicates active station outage
-        recent_window = max(2, int(round(120 / max(1, time_step_minutes))))
-        trailing_all_blackout = (
-            total_columns >= recent_window * 2
-            and bool(np.all(sampled_blackout[-recent_window:]))
-        )
-
-        if (
-            missing_ratio >= self.offline_missing_ratio
-            or saturation_ratio >= self.offline_saturation_threshold
-            or trailing_all_blackout
-        ):
+        if missing_ratio >= self.offline_missing_ratio or saturation_ratio >= self.offline_saturation_threshold:
             return "offline"
-
         if missing_columns > 0 or saturation_ratio >= self.degraded_saturation_threshold:
             return "degraded"
-
         return "ok"
 
 

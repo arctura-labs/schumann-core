@@ -18,6 +18,7 @@ COPY requirements.txt /app/requirements.txt
 RUN pip install --no-cache-dir -r /app/requirements.txt
 
 COPY --chown=schumann:schumann calibrator.py extractor.py fetcher.py main.py /app/
+COPY --chown=schumann:schumann profiles/ /app/profiles/
 
 USER schumann
 
