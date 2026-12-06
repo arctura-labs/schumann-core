@@ -72,7 +72,6 @@ class ColorbarCalibrator:
         self,
         color_space: ColorSpace = "cielab",
         chunk_size: int = 8192,
-        trim_vertical_border_px: int = 0,
     ) -> None:
         if color_space not in ("cielab", "rgb"):
             raise ValueError(f"Unsupported color_space: {color_space}")
@@ -80,7 +79,6 @@ class ColorbarCalibrator:
             raise ValueError("chunk_size must be positive")
         self.color_space: ColorSpace = color_space
         self.chunk_size = chunk_size
-        self.trim_vertical_border_px = max(0, trim_vertical_border_px)
 
     def _to_target_space(self, rgb: NDArray[np.floating | np.integer]) -> NDArray[np.float32]:
         if self.color_space == "cielab":
@@ -105,10 +103,6 @@ class ColorbarCalibrator:
 
         rgb_img = image.convert("RGB") if image.mode != "RGB" else image
         crop_arr = np.asarray(rgb_img.crop(colorbar_bbox), dtype=np.float32)
-
-        if self.trim_vertical_border_px > 0 and crop_arr.shape[0] > 2 * self.trim_vertical_border_px + 2:
-            t = self.trim_vertical_border_px
-            crop_arr = crop_arr[t:-t, :, :]
 
         bar_height, bar_width, _ = crop_arr.shape
         if bar_height < 2:
