@@ -18,10 +18,12 @@ import numpy as np
 
 from calibrator import ColorbarCalibrator
 from extractor import (
+    DEFAULT_PROFILE_PATH,
     SCHEMA_VERSION,
     LayoutError,
     SpectrogramExtractor,
     StaleSourceError,
+    load_profile,
     validate_dataset_contract,
 )
 from fetcher import DEFAULT_USER_AGENT, FetchError, SpectrogramFetcher, StationFetchConfig
@@ -343,9 +345,30 @@ class FetcherTest(unittest.TestCase):
         with self.assertRaises(FetchError):
             fetcher.fetch_station(StationFetchConfig(source="tomsk", urls=("https://down.example/a.png",)))
 
-    def test_profile_has_only_the_primary_https_source(self) -> None:
+    def test_profile_sources_are_https_sos70_copies(self) -> None:
         self.assertEqual(PROFILE.urls, ("https://sos70.ru/provider.php?file=shm.jpg",))
         self.assertEqual(PROFILE.minutes_per_px, 3)
+
+
+class ProfileValidationTest(unittest.TestCase):
+    def _load_with(self, old: str, new: str) -> None:
+        text = DEFAULT_PROFILE_PATH.read_text(encoding="utf-8")
+        self.assertIn(old, text)
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            path = Path(tmp_dir) / "p.toml"
+            path.write_text(text.replace(old, new, 1), encoding="utf-8")
+            load_profile(path)
+
+    def test_incoherent_or_insecure_profiles_are_rejected(self) -> None:
+        cases = (
+            ('"https://sos70.ru/', '"http://sos70.ru/'),
+            ("day_width_px = 481", "day_width_px = 470"),
+            ("plot_bbox = [60, 30, 1501, 430]", "plot_bbox = [60, 30, 1601, 430]"),
+            ("reference_size = [1540, 460]", "reference_size = [40000, 40000]"),
+        )
+        for old, new in cases:
+            with self.subTest(new=new), self.assertRaises(ValueError):
+                self._load_with(old, new)
 
 
 def _upstream(png: bytes) -> httpx.MockTransport:

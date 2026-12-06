@@ -14,7 +14,7 @@ from numpy.typing import NDArray
 from PIL import Image
 
 from calibrator import BoundingBox, ColorbarCalibrator, INTENSITY_MAX, INTENSITY_MIN, rgb_to_cielab
-from fetcher import StationSource
+from fetcher import MAX_IMAGE_PIXELS, StationSource
 
 SCHEMA_VERSION: str = "1.0.0"
 QualityStatus = Literal["ok", "degraded", "offline"]
@@ -76,6 +76,9 @@ class StationProfile:
     max_staleness_minutes: int = 180
     trailing_partial_px: int = 0
     colorbar_trim_px: int = 0
+    # A column has no data when >= blackout_column_fraction of its pixels have max channel <= blackout_rgb_max.
+    blackout_rgb_max: int = 8
+    blackout_column_fraction: float = 0.95
     date_label_gap_px: int = 10  # wider ink gaps start a new label
     palette_bottom_max_lstar: float = 10.0
     palette_top_min_lstar: float = 90.0
@@ -100,6 +103,22 @@ def load_profile(path: Path) -> StationProfile:
     if profile.source not in ("tomsk", "cumiana"):
         raise ValueError(f"Unsupported source in {path}: {profile.source}")
     ZoneInfo(profile.timezone)  # fail fast on an unknown zone name
+    if not profile.urls or any(not url.startswith("https://") for url in profile.urls):
+        raise ValueError(f"Profile {path} URLs must all be HTTPS: {profile.urls}")
+    width, height = profile.reference_size
+    if not (0 < width * height <= MAX_IMAGE_PIXELS):
+        raise ValueError(f"Profile {path} reference_size {profile.reference_size} out of range")
+    boxes = (profile.plot_bbox, profile.colorbar_bbox, profile.date_label_bbox, *profile.frame_lines, *profile.ignore_rects)
+    for left, top, right, bottom in boxes:
+        if not (0 <= left < right <= width and 0 <= top < bottom <= height):
+            raise ValueError(f"Profile {path} box {(left, top, right, bottom)} is outside {profile.reference_size}")
+    # A day is 24 h of columns, optionally plus one trailing 24:00 column (dropped on extraction).
+    day_minutes = {profile.day_width_px * profile.minutes_per_px, (profile.day_width_px - 1) * profile.minutes_per_px}
+    if profile.days < 1 or profile.minutes_per_px < 1 or 24 * 60 not in day_minutes:
+        raise ValueError(
+            f"Profile {path} time axis is incoherent: {profile.days} day(s) of {profile.day_width_px} px "
+            f"at {profile.minutes_per_px} min/px"
+        )
     return profile
 
 
@@ -185,10 +204,6 @@ class SpectrogramExtractor:
     def __init__(
         self,
         calibrator: ColorbarCalibrator | None = None,
-        # JPEG ringing leaves narrow black gaps only ~50% at <=8; measured on real images,
-        # data columns have <=3% of pixels at <=20 and no-data columns >=58%.
-        blackout_rgb_max: int = 20,
-        blackout_column_fraction: float = 0.5,
         whiteout_rgb_min: int = 248,
         saturation_intensity_threshold: int = 995,
         degraded_saturation_threshold: float = 0.25,
@@ -196,8 +211,6 @@ class SpectrogramExtractor:
         offline_missing_ratio: float = 0.50,
     ) -> None:
         self.calibrator = calibrator or ColorbarCalibrator(color_space="cielab")
-        self.blackout_rgb_max = blackout_rgb_max
-        self.blackout_column_fraction = blackout_column_fraction
         self.whiteout_rgb_min = whiteout_rgb_min
         self.saturation_intensity_threshold = saturation_intensity_threshold
         self.degraded_saturation_threshold = degraded_saturation_threshold
@@ -241,9 +254,9 @@ class SpectrogramExtractor:
 
         # 2. Data presence per column, ignoring overlays such as the station logo.
         unmasked = (~plot_masked).sum(axis=0)
-        black = (plot_rgb.max(axis=-1) <= self.blackout_rgb_max) & ~plot_masked
+        black = (plot_rgb.max(axis=-1) <= profile.blackout_rgb_max) & ~plot_masked
         black_fraction = black.sum(axis=0) / np.maximum(unmasked, 1)
-        has_data = (black_fraction < self.blackout_column_fraction) & valid_col & (unmasked > 0)
+        has_data = (black_fraction < profile.blackout_column_fraction) & valid_col & (unmasked > 0)
         data_cols = np.flatnonzero(has_data)
         if data_cols.size <= profile.trailing_partial_px:
             raise StaleSourceError("No data columns found in the spectrogram")

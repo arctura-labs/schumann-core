@@ -30,6 +30,12 @@ window_hours = 24.0
 # by JPEG (measured on the 2026-12-06 image), so it is dropped.
 trailing_partial_px = 1
 
+# No-data columns (station downtime, black future area). JPEG ringing leaves narrow black
+# gaps only ~50% at <= 8; measured on real images, data columns have <= 3% of pixels at
+# <= 20 and no-data columns >= 58%.
+blackout_rgb_max = 20
+blackout_column_fraction = 0.5
+
 # Legend bar interior (white frame at x=1509/1531, y=114/422): top row white, bottom row black.
 colorbar_bbox = [1512, 116, 1528, 422]
 colorbar_trim_px = 1
