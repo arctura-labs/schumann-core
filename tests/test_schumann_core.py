@@ -412,6 +412,10 @@ class PipelineTest(unittest.TestCase):
         self.fetcher = SpectrogramFetcher(sleep_fn=lambda _: None, transport=_upstream(self.png))
         self.payloads: list[dict[str, Any]] = []
 
+    @property
+    def sent(self) -> list[str]:
+        return [ts for payload in self.payloads for ts in payload["timestamps_utc"]]
+
     def _webhook(self, status: int = 200) -> httpx.MockTransport:
         def handler(request: httpx.Request) -> httpx.Response:
             self.assertEqual(request.headers.get("Authorization"), "Bearer test-token")
@@ -446,9 +450,9 @@ class PipelineTest(unittest.TestCase):
                 self.assertEqual(stat.S_IMODE((out_dir / name).stat().st_mode), 0o644)
             self.assertEqual(list(out_dir.glob("*.tmp")), [])
 
-            # First delivery is the full canvas backfill
-            self.assertEqual(len(self.payloads), 1)
-            self.assertEqual(len(self.payloads[0]["timestamps_utc"]), 480 * 2 + 406)
+            # First delivery is the full canvas backfill, split in chunks
+            self.assertEqual(len(self.payloads), 5)
+            self.assertEqual(len(self.sent), 480 * 2 + 406)
 
             state = json.loads((out_dir / ".schumann_state.json").read_text(encoding="utf-8"))
             self.assertEqual(state["url"], "https://sos70.ru/provider.php?file=shm.jpg")
@@ -488,14 +492,45 @@ class PipelineTest(unittest.TestCase):
             out_dir = Path(tmp_dir)
             self.fetcher = SpectrogramFetcher(sleep_fn=lambda _: None, transport=_upstream(first_png))
             self._run(out_dir, reference=datetime(2026, 12, 4, 5, 5, tzinfo=TOMSK).astimezone(timezone.utc))
+            self.payloads_first = self.sent[:]
             self.fetcher = SpectrogramFetcher(sleep_fn=lambda _: None, transport=_upstream(self.png))
             self._run(out_dir)  # 39 h later
 
-            self.assertEqual(len(self.payloads), 2)
-            resumed = self.payloads[1]["timestamps_utc"]
+            resumed = self.sent[len(self.payloads_first):]
             self.assertEqual(resumed[0], "2026-12-03T21:57:00Z")  # 2 overlap slices up to the last ingested 22:00Z
             self.assertEqual(resumed[-1], "2026-12-05T13:15:00Z")
             self.assertEqual(len(resumed), 381 + 406)
+
+    def test_chunked_backfill_fits_a_body_limit_and_resumes_after_a_failure(self) -> None:
+        accepted: list[str] = []
+        fail_on_call = 3
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if len(request.content) > 1_000_000:
+                return httpx.Response(413, request=request)
+            if fail_on_call and len(accepted) >= 2 * 288:
+                return httpx.Response(422, request=request)
+            accepted.extend(json.loads(request.content)["timestamps_utc"])
+            return httpx.Response(200, request=request)
+
+        def run() -> None:
+            run_pipeline(
+                output_dir=out_dir, profile=PROFILE, fetcher=self.fetcher, webhook_url="https://ingest.example/w",
+                webhook_transport=httpx.MockTransport(handler), sleep_fn=lambda _: None, reference_utc=REFERENCE,
+            )
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            out_dir = Path(tmp_dir)
+            with self.assertRaises(WebhookError):
+                run()
+            state = json.loads((out_dir / ".schumann_state.json").read_text(encoding="utf-8"))
+            self.assertEqual(state["last_ingested_timestamp_utc"], accepted[-1])
+            self.assertEqual(len(accepted), 2 * 288)
+
+            fail_on_call = 0
+            run()  # resumes from the last accepted chunk, not from zero
+            self.assertEqual(accepted[-1], "2026-12-05T13:15:00Z")
+            self.assertLess(len(accepted), 2 * 288 + 1366)
 
     def test_offline_by_gaps_is_still_ingested(self) -> None:
         png = image_to_png_bytes(synthetic(blackout_col_ranges=[(END_COL - 400, END_COL - 5)]))
@@ -504,7 +539,7 @@ class PipelineTest(unittest.TestCase):
             dataset = self._run(Path(tmp_dir))
             assert dataset is not None
             self.assertEqual(dataset["quality"]["status"], "offline")
-            self.assertEqual(len(self.payloads), 1)
+            self.assertEqual(len(self.sent), 480 * 2 + 406 - 395)
 
     def test_webhook_synced_is_kept_when_nothing_was_sent(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:

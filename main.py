@@ -38,6 +38,7 @@ from fetcher import (
 logger = logging.getLogger("schumann_core")
 
 JOB_TIMEOUT_SECONDS = 300
+WEBHOOK_CHUNK_TIMESTAMPS = 288  # ~0.5 MB per POST
 
 
 def _on_job_timeout(signum: int, frame: Any) -> None:
@@ -86,7 +87,7 @@ def build_incremental_slice(
     last_ingested_timestamp_utc: str | None,
     overlap_slices: int = 2,
 ) -> dict[str, Any]:
-    """Slice a full dataset down to newly observed timestamps while preserving DATA_CONTRACT.md."""
+    """Slice a full dataset down to newly observed timestamps while preserving the payload format (see README)."""
     if not last_ingested_timestamp_utc:
         return dataset
 
@@ -99,18 +100,19 @@ def build_incremental_slice(
 
     if start_idx == 0:
         return dataset
+    return _slice_dataset(dataset, start_idx)
 
+
+def _slice_dataset(dataset: dict[str, Any], start: int, end: int | None = None) -> dict[str, Any]:
     sliced: dict[str, Any] = {
         "schema_version": dataset["schema_version"],
         "source": dataset["source"],
         "station_timezone_original": dataset["station_timezone_original"],
         "generated_at_utc": dataset["generated_at_utc"],
         "frequency_axis_hz": dataset["frequency_axis_hz"],
-        "timestamps_utc": timestamps[start_idx:],
-        "intensities": dataset["intensities"][start_idx:],
-        "harmonics": {
-            mode: values[start_idx:] for mode, values in dataset["harmonics"].items()
-        },
+        "timestamps_utc": dataset["timestamps_utc"][start:end],
+        "intensities": dataset["intensities"][start:end],
+        "harmonics": {mode: values[start:end] for mode, values in dataset["harmonics"].items()},
         "quality": dict(dataset["quality"]),
     }
     validate_dataset_contract(sliced)
@@ -300,14 +302,17 @@ def run_pipeline(
         )
         webhook_attempted = True
         try:
-            post_ingest_webhook(
-                webhook_url=resolved_webhook_url,
-                payload=slice_payload,
-                auth_token=resolved_webhook_token,
-                sleep_fn=sleep_fn,
-                transport=webhook_transport,
-            )
-            last_ingested_ts = slice_payload["timestamps_utc"][-1]
+            # Small bodies stay under proxy limits, and each accepted chunk is kept if a later one fails.
+            for start in range(0, len(slice_payload["timestamps_utc"]), WEBHOOK_CHUNK_TIMESTAMPS):
+                chunk = _slice_dataset(slice_payload, start, start + WEBHOOK_CHUNK_TIMESTAMPS)
+                post_ingest_webhook(
+                    webhook_url=resolved_webhook_url,
+                    payload=chunk,
+                    auth_token=resolved_webhook_token,
+                    sleep_fn=sleep_fn,
+                    transport=webhook_transport,
+                )
+                last_ingested_ts = chunk["timestamps_utc"][-1]
         except WebhookError as exc:
             webhook_error = exc
             logger.error("Webhook delivery failed (local JSON already updated): %s", exc)
