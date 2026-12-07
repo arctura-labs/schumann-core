@@ -6,6 +6,8 @@ import json
 import os
 import stat
 import tempfile
+import signal
+import time
 import unittest
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -14,6 +16,7 @@ from unittest import mock
 from zoneinfo import ZoneInfo
 
 import httpx
+import main as main_module
 import numpy as np
 
 from calibrator import ColorbarCalibrator
@@ -27,7 +30,7 @@ from extractor import (
     validate_dataset_contract,
 )
 from fetcher import DEFAULT_USER_AGENT, FetchError, SpectrogramFetcher, StationFetchConfig
-from main import WebhookError, build_incremental_slice, main, run_pipeline, write_json_atomic
+from main import WebhookError, post_ingest_webhook, _full_sync_due, build_incremental_slice, main, run_pipeline, write_json_atomic
 from tests.synthetic_spectrogram import (
     PROFILE,
     build_synthetic_palette,
@@ -196,7 +199,7 @@ class LayoutValidationTest(unittest.TestCase):
 
 class ExtractionTest(unittest.TestCase):
     def test_data_contract_and_harmonic_extraction_accuracy(self) -> None:
-        """Dataset adheres to DATA_CONTRACT.md and recovers all 5 Schumann modes."""
+        """Dataset adheres to the README payload format and recovers all 5 Schumann modes."""
         expected_modes = {7.83: 820, 14.3: 640, 20.8: 490, 27.3: 360, 33.8: 250}
         ds = SpectrogramExtractor().extract(
             synthetic(harmonic_amplitudes=expected_modes), PROFILE, reference_utc=REFERENCE
@@ -295,6 +298,24 @@ class FetcherTest(unittest.TestCase):
 
             output_path.unlink()
             self.assertFalse(fetcher.fetch_station(cfg, state_path=state_path, output_path=output_path).unchanged)
+
+    def test_total_download_deadline_stops_a_slow_stream(self) -> None:
+        ticks = iter(range(0, 1000, 40))  # each clock read advances 40 s
+
+        calls: list[int] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            calls.append(1)
+            return httpx.Response(200, content=iter([b"x"] * 10), request=request)
+
+        fetcher = SpectrogramFetcher(
+            total_timeout_seconds=60, sleep_fn=lambda _: None, clock=lambda: next(ticks),
+            transport=httpx.MockTransport(handler),
+        )
+        cfg = StationFetchConfig(source="tomsk", urls=("https://example.test/shm.png",))
+        with self.assertRaisesRegex(FetchError, "exceeded 60s"):
+            fetcher.fetch_station(cfg)
+        self.assertEqual(len(calls), 1)  # a timed-out download is not retried
 
     def test_download_and_pixel_caps(self) -> None:
         calls = 0
@@ -397,6 +418,10 @@ class PipelineTest(unittest.TestCase):
         self.fetcher = SpectrogramFetcher(sleep_fn=lambda _: None, transport=_upstream(self.png))
         self.payloads: list[dict[str, Any]] = []
 
+    @property
+    def sent(self) -> list[str]:
+        return [ts for payload in self.payloads for ts in payload["timestamps_utc"]]
+
     def _webhook(self, status: int = 200) -> httpx.MockTransport:
         def handler(request: httpx.Request) -> httpx.Response:
             self.assertEqual(request.headers.get("Authorization"), "Bearer test-token")
@@ -431,9 +456,9 @@ class PipelineTest(unittest.TestCase):
                 self.assertEqual(stat.S_IMODE((out_dir / name).stat().st_mode), 0o644)
             self.assertEqual(list(out_dir.glob("*.tmp")), [])
 
-            # First delivery is the full canvas backfill
-            self.assertEqual(len(self.payloads), 1)
-            self.assertEqual(len(self.payloads[0]["timestamps_utc"]), 480 * 2 + 406)
+            # First delivery is the full canvas backfill, split in chunks
+            self.assertEqual(len(self.payloads), 5)
+            self.assertEqual(len(self.sent), 480 * 2 + 406)
 
             state = json.loads((out_dir / ".schumann_state.json").read_text(encoding="utf-8"))
             self.assertEqual(state["url"], "https://sos70.ru/provider.php?file=shm.jpg")
@@ -462,7 +487,7 @@ class PipelineTest(unittest.TestCase):
             written = json.loads((out_dir / "latest_24h.json").read_text(encoding="utf-8"))
             self.assertEqual(written["quality"]["status"], "offline")
 
-    def test_incremental_after_outage_longer_than_24h_uses_the_full_canvas(self) -> None:
+    def test_full_canvas_is_resent_when_the_last_full_sync_is_over_a_day_old(self) -> None:
         day1 = date(2026, 12, 2)
         first_png = image_to_png_bytes(
             generate_synthetic_spectrogram(
@@ -473,14 +498,70 @@ class PipelineTest(unittest.TestCase):
             out_dir = Path(tmp_dir)
             self.fetcher = SpectrogramFetcher(sleep_fn=lambda _: None, transport=_upstream(first_png))
             self._run(out_dir, reference=datetime(2026, 12, 4, 5, 5, tzinfo=TOMSK).astimezone(timezone.utc))
+            self.payloads_first = self.sent[:]
             self.fetcher = SpectrogramFetcher(sleep_fn=lambda _: None, transport=_upstream(self.png))
             self._run(out_dir)  # 39 h later
 
-            self.assertEqual(len(self.payloads), 2)
-            resumed = self.payloads[1]["timestamps_utc"]
-            self.assertEqual(resumed[0], "2026-12-03T21:57:00Z")  # 2 overlap slices up to the last ingested 22:00Z
+            resumed = self.sent[len(self.payloads_first):]
+            self.assertEqual(resumed[0], "2026-12-02T17:00:00Z")  # 39 h since the last full sync: full resend
             self.assertEqual(resumed[-1], "2026-12-05T13:15:00Z")
-            self.assertEqual(len(resumed), 381 + 406)
+            self.assertEqual(len(resumed), 480 * 2 + 406)
+
+    def test_chunked_backfill_fits_a_body_limit_and_retries_after_a_failure(self) -> None:
+        accepted: list[str] = []
+        fail_on_call = 3
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if len(request.content) > 1_000_000:
+                return httpx.Response(413, request=request)
+            if fail_on_call and len(accepted) >= 2 * 288:
+                return httpx.Response(422, request=request)
+            accepted.extend(json.loads(request.content)["timestamps_utc"])
+            return httpx.Response(200, request=request)
+
+        def run() -> None:
+            run_pipeline(
+                output_dir=out_dir, profile=PROFILE, fetcher=self.fetcher, webhook_url="https://ingest.example/w",
+                webhook_transport=httpx.MockTransport(handler), sleep_fn=lambda _: None, reference_utc=REFERENCE,
+            )
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            out_dir = Path(tmp_dir)
+            with self.assertRaises(WebhookError):
+                run()
+            state = json.loads((out_dir / ".schumann_state.json").read_text(encoding="utf-8"))
+            self.assertEqual(state["last_ingested_timestamp_utc"], accepted[-1])
+            self.assertEqual(len(accepted), 2 * 288)
+
+            fail_on_call = 0
+            run()  # the full sync never finished, so it is sent again
+            self.assertEqual(accepted[-1], "2026-12-05T13:15:00Z")
+
+    def test_full_resend_is_due_once_a_day(self) -> None:
+        now = REFERENCE
+        self.assertTrue(_full_sync_due({}, now))
+        self.assertTrue(_full_sync_due({"last_full_sync_utc": "garbage"}, now))
+        self.assertFalse(_full_sync_due({"last_full_sync_utc": "2026-12-04T13:21:00Z"}, now))
+        self.assertTrue(_full_sync_due({"last_full_sync_utc": "2026-12-04T13:20:00Z"}, now))
+
+    def test_full_sync_time_survives_incremental_runs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            out_dir = Path(tmp_dir)
+            self._run(out_dir)
+            self._run(out_dir, reference=REFERENCE + timedelta(hours=1))
+            state = json.loads((out_dir / ".schumann_state.json").read_text(encoding="utf-8"))
+            self.assertEqual(state["last_full_sync_utc"], "2026-12-05T13:20:00Z")
+
+    def test_full_sync_time_is_stored_only_after_a_full_delivery(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            out_dir = Path(tmp_dir)
+            with self.assertRaises(WebhookError):
+                self._run(out_dir, status=422)
+            state = json.loads((out_dir / ".schumann_state.json").read_text(encoding="utf-8"))
+            self.assertNotIn("last_full_sync_utc", state)
+            self._run(out_dir)
+            state = json.loads((out_dir / ".schumann_state.json").read_text(encoding="utf-8"))
+            self.assertEqual(state["last_full_sync_utc"], "2026-12-05T13:20:00Z")
 
     def test_offline_by_gaps_is_still_ingested(self) -> None:
         png = image_to_png_bytes(synthetic(blackout_col_ranges=[(END_COL - 400, END_COL - 5)]))
@@ -489,7 +570,7 @@ class PipelineTest(unittest.TestCase):
             dataset = self._run(Path(tmp_dir))
             assert dataset is not None
             self.assertEqual(dataset["quality"]["status"], "offline")
-            self.assertEqual(len(self.payloads), 1)
+            self.assertEqual(len(self.sent), 480 * 2 + 406 - 395)
 
     def test_webhook_synced_is_kept_when_nothing_was_sent(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
@@ -542,6 +623,41 @@ class PipelineTest(unittest.TestCase):
             self.assertEqual(self.payloads, [])
 
 
+class WebhookRetryTest(unittest.TestCase):
+    def _post(self, statuses: list[int | Exception]) -> tuple[list[float], int]:
+        calls: list[int] = []
+        sleeps: list[float] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            outcome = statuses[len(calls)]
+            calls.append(1)
+            if isinstance(outcome, Exception):
+                raise outcome
+            return httpx.Response(outcome, request=request)
+
+        try:
+            post_ingest_webhook(
+                "https://ingest.example/w", {"timestamps_utc": ["2026-12-05T13:15:00Z"]},
+                sleep_fn=sleeps.append, transport=httpx.MockTransport(handler),
+            )
+        finally:
+            self.calls = len(calls)
+        return sleeps, len(calls)
+
+    def test_retries_5xx_with_backoff_then_succeeds(self) -> None:
+        self.assertEqual(self._post([503, 429, 200]), ([1.0, 2.0], 3))
+
+    def test_gives_up_on_4xx_without_retrying(self) -> None:
+        with self.assertRaises(WebhookError):
+            self._post([400, 200])
+        self.assertEqual(self.calls, 1)
+
+    def test_network_errors_exhaust_attempts(self) -> None:
+        with self.assertRaises(WebhookError):
+            self._post([httpx.ReadTimeout("slow")] * 3)
+        self.assertEqual(self.calls, 3)
+
+
 class CliTest(unittest.TestCase):
     def _today_image(self, base: Path) -> Path:
         now_local = datetime.now(TOMSK).replace(tzinfo=None)
@@ -565,6 +681,26 @@ class CliTest(unittest.TestCase):
             validate_dataset_contract(written)
             self.assertEqual(written["source"], "tomsk")
             self.assertEqual(written["station_timezone_original"], "UTC+7")
+
+    def test_job_timeout_returns_nonzero(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir, mock.patch("main.JOB_TIMEOUT_SECONDS", 1), mock.patch(
+            "main.run_pipeline", side_effect=lambda **_: time.sleep(5)
+        ):
+            self.assertEqual(main(["--output-dir", tmp_dir]), 1)
+        self.assertEqual(signal.alarm(0), 0)  # the job alarm is cleared on the way out
+
+    def test_job_alarm_is_cleared_after_success(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir, mock.patch("main.run_pipeline"):
+            self.assertEqual(main(["--output-dir", tmp_dir]), 0)
+        self.assertEqual(signal.alarm(0), 0)
+
+    def test_job_timeout_is_not_swallowed_by_network_error_handlers(self) -> None:
+        def slow(request: httpx.Request) -> httpx.Response:
+            raise main_module.JobTimeout("alarm")  # raised inside httpx's transport call
+
+        fetcher = SpectrogramFetcher(sleep_fn=lambda _: None, transport=httpx.MockTransport(slow))
+        with tempfile.TemporaryDirectory() as tmp_dir, mock.patch("main.SpectrogramFetcher", return_value=fetcher):
+            self.assertEqual(main(["--output-dir", tmp_dir]), 1)
 
     def test_cli_returns_nonzero_on_webhook_failure_and_layout_error(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:

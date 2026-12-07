@@ -378,7 +378,7 @@ class SpectrogramExtractor:
 
 
 def validate_dataset_contract(dataset: dict[str, Any]) -> None:
-    """Validate that a generated dictionary strictly conforms to DATA_CONTRACT.md."""
+    """Validate that a generated dictionary strictly conforms to the payload format documented in the README."""
     required_keys = {
         "schema_version",
         "source",

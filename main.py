@@ -6,6 +6,7 @@ import argparse
 import json
 import logging
 import os
+import signal
 import sys
 import tempfile
 import time
@@ -35,6 +36,18 @@ from fetcher import (
 )
 
 logger = logging.getLogger("schumann_core")
+
+JOB_TIMEOUT_SECONDS = 300
+FULL_SYNC_INTERVAL = timedelta(hours=24)
+WEBHOOK_CHUNK_TIMESTAMPS = 288  # ~0.5 MB per POST
+
+
+class JobTimeout(BaseException):
+    """Job-wide deadline; a BaseException so httpx/OSError handlers cannot swallow it."""
+
+
+def _on_job_timeout(signum: int, frame: Any) -> None:
+    raise JobTimeout(f"Job exceeded {JOB_TIMEOUT_SECONDS}s")
 
 
 def write_json_atomic(target_path: Path, payload: dict[str, Any], compact: bool = True) -> None:
@@ -79,7 +92,7 @@ def build_incremental_slice(
     last_ingested_timestamp_utc: str | None,
     overlap_slices: int = 2,
 ) -> dict[str, Any]:
-    """Slice a full dataset down to newly observed timestamps while preserving DATA_CONTRACT.md."""
+    """Slice a full dataset down to newly observed timestamps while preserving the payload format (see README)."""
     if not last_ingested_timestamp_utc:
         return dataset
 
@@ -92,18 +105,19 @@ def build_incremental_slice(
 
     if start_idx == 0:
         return dataset
+    return _slice_dataset(dataset, start_idx)
 
+
+def _slice_dataset(dataset: dict[str, Any], start: int, end: int | None = None) -> dict[str, Any]:
     sliced: dict[str, Any] = {
         "schema_version": dataset["schema_version"],
         "source": dataset["source"],
         "station_timezone_original": dataset["station_timezone_original"],
         "generated_at_utc": dataset["generated_at_utc"],
         "frequency_axis_hz": dataset["frequency_axis_hz"],
-        "timestamps_utc": timestamps[start_idx:],
-        "intensities": dataset["intensities"][start_idx:],
-        "harmonics": {
-            mode: values[start_idx:] for mode, values in dataset["harmonics"].items()
-        },
+        "timestamps_utc": dataset["timestamps_utc"][start:end],
+        "intensities": dataset["intensities"][start:end],
+        "harmonics": {mode: values[start:end] for mode, values in dataset["harmonics"].items()},
         "quality": dict(dataset["quality"]),
     }
     validate_dataset_contract(sliced)
@@ -169,6 +183,13 @@ def post_ingest_webhook(
     if isinstance(last_exc, httpx.HTTPStatusError):
         detail = f"HTTP {last_exc.response.status_code}: {last_exc.response.text[:300]!r}"
     raise WebhookError(f"Failed to deliver payload to webhook {webhook_url}: {detail}") from last_exc
+
+
+def _full_sync_due(state: dict[str, Any], now_utc: datetime) -> bool:
+    try:
+        return now_utc - _parse_utc(state["last_full_sync_utc"]) >= FULL_SYNC_INTERVAL
+    except (KeyError, ValueError):
+        return True
 
 
 def run_pipeline(
@@ -277,6 +298,7 @@ def run_pipeline(
         )
 
     webhook_error: WebhookError | None = None
+    last_full_sync = prior_state.get("last_full_sync_utc")
     last_ingested_ts = prior_state.get("last_ingested_timestamp_utc")
     # Only stale or frozen data is withheld; gaps and saturation still leave real measurements.
     data_end_utc = _parse_utc(full_canvas_dataset["timestamps_utc"][-1])
@@ -285,7 +307,10 @@ def run_pipeline(
     if resolved_webhook_url and stale:
         logger.warning("Data ends at %s (stale or frozen upstream); nothing ingested.", data_end_utc)
     elif resolved_webhook_url:
-        needs_full_backfill = (not last_ingested_ts) or force or multi_day_was_missing
+        # Daily full resend: the upsert replaces zeros under the logo and columns the source filled late.
+        needs_full_backfill = (
+            (not last_ingested_ts) or force or multi_day_was_missing or _full_sync_due(prior_state, now_utc)
+        )
         slice_payload = (
             full_canvas_dataset
             if needs_full_backfill
@@ -293,14 +318,19 @@ def run_pipeline(
         )
         webhook_attempted = True
         try:
-            post_ingest_webhook(
-                webhook_url=resolved_webhook_url,
-                payload=slice_payload,
-                auth_token=resolved_webhook_token,
-                sleep_fn=sleep_fn,
-                transport=webhook_transport,
-            )
-            last_ingested_ts = slice_payload["timestamps_utc"][-1]
+            # Small bodies stay under proxy limits, and each accepted chunk is kept if a later one fails.
+            for start in range(0, len(slice_payload["timestamps_utc"]), WEBHOOK_CHUNK_TIMESTAMPS):
+                chunk = _slice_dataset(slice_payload, start, start + WEBHOOK_CHUNK_TIMESTAMPS)
+                post_ingest_webhook(
+                    webhook_url=resolved_webhook_url,
+                    payload=chunk,
+                    auth_token=resolved_webhook_token,
+                    sleep_fn=sleep_fn,
+                    transport=webhook_transport,
+                )
+                last_ingested_ts = max(last_ingested_ts or "", chunk["timestamps_utc"][-1])
+            if needs_full_backfill:
+                last_full_sync = now_utc.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         except WebhookError as exc:
             webhook_error = exc
             logger.error("Webhook delivery failed (local JSON already updated): %s", exc)
@@ -318,6 +348,8 @@ def run_pipeline(
             else prior_state.get("webhook_synced", "true")
         ),
     }
+    if last_full_sync:
+        new_state["last_full_sync_utc"] = last_full_sync
     if last_ingested_ts:
         new_state["last_ingested_timestamp_utc"] = last_ingested_ts
     write_json_atomic(state_path, new_state, compact=True)
@@ -391,6 +423,9 @@ def main(argv: list[str] | None = None) -> int:
     calibrator = ColorbarCalibrator(color_space=color_space)
     extractor = SpectrogramExtractor(calibrator=calibrator)
 
+    if hasattr(signal, "SIGALRM"):  # shortcut: no job limit on Windows, the job runs in Docker/Linux
+        signal.signal(signal.SIGALRM, _on_job_timeout)
+        signal.alarm(JOB_TIMEOUT_SECONDS)
     try:
         run_pipeline(
             output_dir=args.output_dir,
@@ -405,6 +440,12 @@ def main(argv: list[str] | None = None) -> int:
     except Exception as exc:
         logger.exception("Pipeline execution failed: %s", exc)
         return 1
+    except JobTimeout as exc:
+        logger.error("Pipeline aborted: %s", exc)
+        return 1
+    finally:
+        if hasattr(signal, "SIGALRM"):
+            signal.alarm(0)
 
 
 if __name__ == "__main__":
