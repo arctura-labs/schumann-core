@@ -28,7 +28,7 @@ from extractor import (
     validate_dataset_contract,
 )
 from fetcher import DEFAULT_USER_AGENT, FetchError, SpectrogramFetcher, StationFetchConfig
-from main import WebhookError, _full_sync_due, build_incremental_slice, main, run_pipeline, write_json_atomic
+from main import WebhookError, post_ingest_webhook, _full_sync_due, build_incremental_slice, main, run_pipeline, write_json_atomic
 from tests.synthetic_spectrogram import (
     PROFILE,
     build_synthetic_palette,
@@ -607,6 +607,41 @@ class PipelineTest(unittest.TestCase):
             for name in ("latest_24h.json", "latest_72h.json"):
                 self.assertEqual(json.loads((out_dir / name).read_text(encoding="utf-8")), {"previous": True})
             self.assertEqual(self.payloads, [])
+
+
+class WebhookRetryTest(unittest.TestCase):
+    def _post(self, statuses: list[int | Exception]) -> tuple[list[float], int]:
+        calls: list[int] = []
+        sleeps: list[float] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            outcome = statuses[len(calls)]
+            calls.append(1)
+            if isinstance(outcome, Exception):
+                raise outcome
+            return httpx.Response(outcome, request=request)
+
+        try:
+            post_ingest_webhook(
+                "https://ingest.example/w", {"timestamps_utc": ["2026-12-05T13:15:00Z"]},
+                sleep_fn=sleeps.append, transport=httpx.MockTransport(handler),
+            )
+        finally:
+            self.calls = len(calls)
+        return sleeps, len(calls)
+
+    def test_retries_5xx_with_backoff_then_succeeds(self) -> None:
+        self.assertEqual(self._post([503, 429, 200]), ([1.0, 2.0], 3))
+
+    def test_gives_up_on_4xx_without_retrying(self) -> None:
+        with self.assertRaises(WebhookError):
+            self._post([400, 200])
+        self.assertEqual(self.calls, 1)
+
+    def test_network_errors_exhaust_attempts(self) -> None:
+        with self.assertRaises(WebhookError):
+            self._post([httpx.ReadTimeout("slow")] * 3)
+        self.assertEqual(self.calls, 3)
 
 
 class CliTest(unittest.TestCase):
