@@ -197,7 +197,7 @@ class LayoutValidationTest(unittest.TestCase):
 
 class ExtractionTest(unittest.TestCase):
     def test_data_contract_and_harmonic_extraction_accuracy(self) -> None:
-        """Dataset adheres to DATA_CONTRACT.md and recovers all 5 Schumann modes."""
+        """Dataset adheres to the README payload format and recovers all 5 Schumann modes."""
         expected_modes = {7.83: 820, 14.3: 640, 20.8: 490, 27.3: 360, 33.8: 250}
         ds = SpectrogramExtractor().extract(
             synthetic(harmonic_amplitudes=expected_modes), PROFILE, reference_utc=REFERENCE
