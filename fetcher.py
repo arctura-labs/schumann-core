@@ -55,6 +55,10 @@ class ResponseTooLargeError(FetchError):
     """Raised when an upstream response exceeds the download size cap (never retried)."""
 
 
+class DownloadTimeoutError(FetchError):
+    """The whole download (all attempts) exceeded its total time budget."""
+
+
 class InsecureURLError(FetchError):
     """Raised when a request (including a redirect hop) is not HTTPS (never retried)."""
 
@@ -102,12 +106,14 @@ class SpectrogramFetcher:
     def __init__(
         self,
         timeout_seconds: float = 15.0,
+        total_timeout_seconds: float = 60.0,
         connect_timeout_seconds: float = 5.0,
         max_retries: int = 3,
         backoff_base_seconds: float = 1.0,
         user_agent: str = DEFAULT_USER_AGENT,
         max_download_bytes: int = MAX_DOWNLOAD_BYTES,
         sleep_fn: Callable[[float], None] = time.sleep,
+        clock: Callable[[], float] = time.monotonic,
         transport: httpx.BaseTransport | None = None,
     ) -> None:
         if max_retries < 1:
@@ -116,6 +122,7 @@ class SpectrogramFetcher:
             timeout=timeout_seconds,
             connect=min(connect_timeout_seconds, timeout_seconds),
         )
+        self.total_timeout_seconds = total_timeout_seconds
         self.max_retries = max_retries
         self.max_download_bytes = max_download_bytes
         self.backoff_base_seconds = backoff_base_seconds
@@ -127,10 +134,13 @@ class SpectrogramFetcher:
             "Accept-Encoding": "identity",
         }
         self._sleep = sleep_fn
+        self._clock = clock
         self._transport = transport
 
     def _download_url(self, client: httpx.Client, url: str) -> bytes:
         last_exc: Exception | None = None
+        # httpx timeouts are per read; this caps the whole download, retries included.
+        deadline = self._clock() + self.total_timeout_seconds
         for attempt in range(1, self.max_retries + 1):
             try:
                 with client.stream("GET", url) as response:
@@ -144,6 +154,10 @@ class SpectrogramFetcher:
                     body = bytearray()
                     for chunk in response.iter_bytes():
                         body.extend(chunk)
+                        if self._clock() > deadline:
+                            raise DownloadTimeoutError(
+                                f"Download from {url} exceeded {self.total_timeout_seconds:.0f}s"
+                            )
                         if len(body) > self.max_download_bytes:
                             raise ResponseTooLargeError(
                                 f"Response from {url} exceeds {self.max_download_bytes} bytes"
@@ -151,7 +165,7 @@ class SpectrogramFetcher:
                 if not body:
                     raise FetchError(f"Empty response body from {url}")
                 return bytes(body)
-            except (ResponseTooLargeError, InsecureURLError):
+            except (ResponseTooLargeError, DownloadTimeoutError, InsecureURLError):
                 raise
             except httpx.TooManyRedirects as exc:
                 raise FetchError(f"Too many redirects fetching {url}") from exc

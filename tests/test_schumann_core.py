@@ -6,6 +6,7 @@ import json
 import os
 import stat
 import tempfile
+import time
 import unittest
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -296,6 +297,20 @@ class FetcherTest(unittest.TestCase):
             output_path.unlink()
             self.assertFalse(fetcher.fetch_station(cfg, state_path=state_path, output_path=output_path).unchanged)
 
+    def test_total_download_deadline_stops_a_slow_stream(self) -> None:
+        ticks = iter(range(0, 1000, 40))  # each clock read advances 40 s
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, content=iter([b"x"] * 10), request=request)
+
+        fetcher = SpectrogramFetcher(
+            total_timeout_seconds=60, sleep_fn=lambda _: None, clock=lambda: next(ticks),
+            transport=httpx.MockTransport(handler),
+        )
+        cfg = StationFetchConfig(source="tomsk", urls=("https://example.test/shm.png",))
+        with self.assertRaisesRegex(FetchError, "exceeded 60s"):
+            fetcher.fetch_station(cfg)
+
     def test_download_and_pixel_caps(self) -> None:
         calls = 0
 
@@ -565,6 +580,12 @@ class CliTest(unittest.TestCase):
             validate_dataset_contract(written)
             self.assertEqual(written["source"], "tomsk")
             self.assertEqual(written["station_timezone_original"], "UTC+7")
+
+    def test_job_timeout_returns_nonzero(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir, mock.patch("main.JOB_TIMEOUT_SECONDS", 1), mock.patch(
+            "main.run_pipeline", side_effect=lambda **_: time.sleep(5)
+        ):
+            self.assertEqual(main(["--output-dir", tmp_dir]), 1)
 
     def test_cli_returns_nonzero_on_webhook_failure_and_layout_error(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:

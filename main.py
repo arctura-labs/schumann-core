@@ -6,6 +6,7 @@ import argparse
 import json
 import logging
 import os
+import signal
 import sys
 import tempfile
 import time
@@ -35,6 +36,12 @@ from fetcher import (
 )
 
 logger = logging.getLogger("schumann_core")
+
+JOB_TIMEOUT_SECONDS = 300
+
+
+def _on_job_timeout(signum: int, frame: Any) -> None:
+    raise TimeoutError(f"Job exceeded {JOB_TIMEOUT_SECONDS}s")
 
 
 def write_json_atomic(target_path: Path, payload: dict[str, Any], compact: bool = True) -> None:
@@ -391,6 +398,9 @@ def main(argv: list[str] | None = None) -> int:
     calibrator = ColorbarCalibrator(color_space=color_space)
     extractor = SpectrogramExtractor(calibrator=calibrator)
 
+    if hasattr(signal, "SIGALRM"):  # shortcut: no job limit on Windows, the job runs in Docker/Linux
+        signal.signal(signal.SIGALRM, _on_job_timeout)
+        signal.alarm(JOB_TIMEOUT_SECONDS)
     try:
         run_pipeline(
             output_dir=args.output_dir,
@@ -405,6 +415,9 @@ def main(argv: list[str] | None = None) -> int:
     except Exception as exc:
         logger.exception("Pipeline execution failed: %s", exc)
         return 1
+    finally:
+        if hasattr(signal, "SIGALRM"):
+            signal.alarm(0)
 
 
 if __name__ == "__main__":
