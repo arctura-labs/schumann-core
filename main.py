@@ -38,6 +38,7 @@ from fetcher import (
 logger = logging.getLogger("schumann_core")
 
 JOB_TIMEOUT_SECONDS = 300
+FULL_SYNC_INTERVAL = timedelta(hours=24)
 WEBHOOK_CHUNK_TIMESTAMPS = 288  # ~0.5 MB per POST
 
 
@@ -180,6 +181,13 @@ def post_ingest_webhook(
     raise WebhookError(f"Failed to deliver payload to webhook {webhook_url}: {detail}") from last_exc
 
 
+def _full_sync_due(state: dict[str, Any], now_utc: datetime) -> bool:
+    try:
+        return now_utc - _parse_utc(state["last_full_sync_utc"]) >= FULL_SYNC_INTERVAL
+    except (KeyError, ValueError):
+        return True
+
+
 def run_pipeline(
     output_dir: Path,
     profile: StationProfile,
@@ -286,6 +294,7 @@ def run_pipeline(
         )
 
     webhook_error: WebhookError | None = None
+    last_full_sync = prior_state.get("last_full_sync_utc")
     last_ingested_ts = prior_state.get("last_ingested_timestamp_utc")
     # Only stale or frozen data is withheld; gaps and saturation still leave real measurements.
     data_end_utc = _parse_utc(full_canvas_dataset["timestamps_utc"][-1])
@@ -294,7 +303,10 @@ def run_pipeline(
     if resolved_webhook_url and stale:
         logger.warning("Data ends at %s (stale or frozen upstream); nothing ingested.", data_end_utc)
     elif resolved_webhook_url:
-        needs_full_backfill = (not last_ingested_ts) or force or multi_day_was_missing
+        # Daily full resend: the upsert replaces zeros under the logo and columns the source filled late.
+        needs_full_backfill = (
+            (not last_ingested_ts) or force or multi_day_was_missing or _full_sync_due(prior_state, now_utc)
+        )
         slice_payload = (
             full_canvas_dataset
             if needs_full_backfill
@@ -312,7 +324,9 @@ def run_pipeline(
                     sleep_fn=sleep_fn,
                     transport=webhook_transport,
                 )
-                last_ingested_ts = chunk["timestamps_utc"][-1]
+                last_ingested_ts = max(last_ingested_ts or "", chunk["timestamps_utc"][-1])
+            if needs_full_backfill:
+                last_full_sync = now_utc.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         except WebhookError as exc:
             webhook_error = exc
             logger.error("Webhook delivery failed (local JSON already updated): %s", exc)
@@ -330,6 +344,8 @@ def run_pipeline(
             else prior_state.get("webhook_synced", "true")
         ),
     }
+    if last_full_sync:
+        new_state["last_full_sync_utc"] = last_full_sync
     if last_ingested_ts:
         new_state["last_ingested_timestamp_utc"] = last_ingested_ts
     write_json_atomic(state_path, new_state, compact=True)

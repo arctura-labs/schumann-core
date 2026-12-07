@@ -28,7 +28,7 @@ from extractor import (
     validate_dataset_contract,
 )
 from fetcher import DEFAULT_USER_AGENT, FetchError, SpectrogramFetcher, StationFetchConfig
-from main import WebhookError, build_incremental_slice, main, run_pipeline, write_json_atomic
+from main import WebhookError, _full_sync_due, build_incremental_slice, main, run_pipeline, write_json_atomic
 from tests.synthetic_spectrogram import (
     PROFILE,
     build_synthetic_palette,
@@ -481,7 +481,7 @@ class PipelineTest(unittest.TestCase):
             written = json.loads((out_dir / "latest_24h.json").read_text(encoding="utf-8"))
             self.assertEqual(written["quality"]["status"], "offline")
 
-    def test_incremental_after_outage_longer_than_24h_uses_the_full_canvas(self) -> None:
+    def test_full_canvas_is_resent_when_the_last_full_sync_is_over_a_day_old(self) -> None:
         day1 = date(2026, 12, 2)
         first_png = image_to_png_bytes(
             generate_synthetic_spectrogram(
@@ -497,11 +497,11 @@ class PipelineTest(unittest.TestCase):
             self._run(out_dir)  # 39 h later
 
             resumed = self.sent[len(self.payloads_first):]
-            self.assertEqual(resumed[0], "2026-12-03T21:57:00Z")  # 2 overlap slices up to the last ingested 22:00Z
+            self.assertEqual(resumed[0], "2026-12-02T17:00:00Z")  # 39 h since the last full sync: full resend
             self.assertEqual(resumed[-1], "2026-12-05T13:15:00Z")
-            self.assertEqual(len(resumed), 381 + 406)
+            self.assertEqual(len(resumed), 480 * 2 + 406)
 
-    def test_chunked_backfill_fits_a_body_limit_and_resumes_after_a_failure(self) -> None:
+    def test_chunked_backfill_fits_a_body_limit_and_retries_after_a_failure(self) -> None:
         accepted: list[str] = []
         fail_on_call = 3
 
@@ -528,9 +528,26 @@ class PipelineTest(unittest.TestCase):
             self.assertEqual(len(accepted), 2 * 288)
 
             fail_on_call = 0
-            run()  # resumes from the last accepted chunk, not from zero
+            run()  # the full sync never finished, so it is sent again
             self.assertEqual(accepted[-1], "2026-12-05T13:15:00Z")
-            self.assertLess(len(accepted), 2 * 288 + 1366)
+
+    def test_full_resend_is_due_once_a_day(self) -> None:
+        now = REFERENCE
+        self.assertTrue(_full_sync_due({}, now))
+        self.assertTrue(_full_sync_due({"last_full_sync_utc": "garbage"}, now))
+        self.assertFalse(_full_sync_due({"last_full_sync_utc": "2026-12-04T13:21:00Z"}, now))
+        self.assertTrue(_full_sync_due({"last_full_sync_utc": "2026-12-04T13:20:00Z"}, now))
+
+    def test_full_sync_time_is_stored_only_after_a_full_delivery(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            out_dir = Path(tmp_dir)
+            with self.assertRaises(WebhookError):
+                self._run(out_dir, status=422)
+            state = json.loads((out_dir / ".schumann_state.json").read_text(encoding="utf-8"))
+            self.assertNotIn("last_full_sync_utc", state)
+            self._run(out_dir)
+            state = json.loads((out_dir / ".schumann_state.json").read_text(encoding="utf-8"))
+            self.assertEqual(state["last_full_sync_utc"], "2026-12-05T13:20:00Z")
 
     def test_offline_by_gaps_is_still_ingested(self) -> None:
         png = image_to_png_bytes(synthetic(blackout_col_ranges=[(END_COL - 400, END_COL - 5)]))
