@@ -142,6 +142,8 @@ class SpectrogramFetcher:
         # httpx timeouts are per read; this caps the whole download, retries included.
         deadline = self._clock() + self.total_timeout_seconds
         for attempt in range(1, self.max_retries + 1):
+            if self._clock() > deadline:
+                raise DownloadTimeoutError(f"Download from {url} exceeded {self.total_timeout_seconds:.0f}s")
             try:
                 with client.stream("GET", url) as response:
                     if response.status_code in RETRYABLE_STATUS_CODES:

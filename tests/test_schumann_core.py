@@ -6,6 +6,7 @@ import json
 import os
 import stat
 import tempfile
+import signal
 import time
 import unittest
 from datetime import date, datetime, timedelta, timezone
@@ -15,6 +16,7 @@ from unittest import mock
 from zoneinfo import ZoneInfo
 
 import httpx
+import main as main_module
 import numpy as np
 
 from calibrator import ColorbarCalibrator
@@ -300,7 +302,10 @@ class FetcherTest(unittest.TestCase):
     def test_total_download_deadline_stops_a_slow_stream(self) -> None:
         ticks = iter(range(0, 1000, 40))  # each clock read advances 40 s
 
+        calls: list[int] = []
+
         def handler(request: httpx.Request) -> httpx.Response:
+            calls.append(1)
             return httpx.Response(200, content=iter([b"x"] * 10), request=request)
 
         fetcher = SpectrogramFetcher(
@@ -310,6 +315,7 @@ class FetcherTest(unittest.TestCase):
         cfg = StationFetchConfig(source="tomsk", urls=("https://example.test/shm.png",))
         with self.assertRaisesRegex(FetchError, "exceeded 60s"):
             fetcher.fetch_station(cfg)
+        self.assertEqual(len(calls), 1)  # a timed-out download is not retried
 
     def test_download_and_pixel_caps(self) -> None:
         calls = 0
@@ -538,6 +544,14 @@ class PipelineTest(unittest.TestCase):
         self.assertFalse(_full_sync_due({"last_full_sync_utc": "2026-12-04T13:21:00Z"}, now))
         self.assertTrue(_full_sync_due({"last_full_sync_utc": "2026-12-04T13:20:00Z"}, now))
 
+    def test_full_sync_time_survives_incremental_runs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            out_dir = Path(tmp_dir)
+            self._run(out_dir)
+            self._run(out_dir, reference=REFERENCE + timedelta(hours=1))
+            state = json.loads((out_dir / ".schumann_state.json").read_text(encoding="utf-8"))
+            self.assertEqual(state["last_full_sync_utc"], "2026-12-05T13:20:00Z")
+
     def test_full_sync_time_is_stored_only_after_a_full_delivery(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
             out_dir = Path(tmp_dir)
@@ -672,6 +686,20 @@ class CliTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp_dir, mock.patch("main.JOB_TIMEOUT_SECONDS", 1), mock.patch(
             "main.run_pipeline", side_effect=lambda **_: time.sleep(5)
         ):
+            self.assertEqual(main(["--output-dir", tmp_dir]), 1)
+        self.assertEqual(signal.alarm(0), 0)  # the job alarm is cleared on the way out
+
+    def test_job_alarm_is_cleared_after_success(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir, mock.patch("main.run_pipeline"):
+            self.assertEqual(main(["--output-dir", tmp_dir]), 0)
+        self.assertEqual(signal.alarm(0), 0)
+
+    def test_job_timeout_is_not_swallowed_by_network_error_handlers(self) -> None:
+        def slow(request: httpx.Request) -> httpx.Response:
+            raise main_module.JobTimeout("alarm")  # raised inside httpx's transport call
+
+        fetcher = SpectrogramFetcher(sleep_fn=lambda _: None, transport=httpx.MockTransport(slow))
+        with tempfile.TemporaryDirectory() as tmp_dir, mock.patch("main.SpectrogramFetcher", return_value=fetcher):
             self.assertEqual(main(["--output-dir", tmp_dir]), 1)
 
     def test_cli_returns_nonzero_on_webhook_failure_and_layout_error(self) -> None:

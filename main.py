@@ -42,8 +42,12 @@ FULL_SYNC_INTERVAL = timedelta(hours=24)
 WEBHOOK_CHUNK_TIMESTAMPS = 288  # ~0.5 MB per POST
 
 
+class JobTimeout(BaseException):
+    """Job-wide deadline; a BaseException so httpx/OSError handlers cannot swallow it."""
+
+
 def _on_job_timeout(signum: int, frame: Any) -> None:
-    raise TimeoutError(f"Job exceeded {JOB_TIMEOUT_SECONDS}s")
+    raise JobTimeout(f"Job exceeded {JOB_TIMEOUT_SECONDS}s")
 
 
 def write_json_atomic(target_path: Path, payload: dict[str, Any], compact: bool = True) -> None:
@@ -435,6 +439,9 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     except Exception as exc:
         logger.exception("Pipeline execution failed: %s", exc)
+        return 1
+    except JobTimeout as exc:
+        logger.error("Pipeline aborted: %s", exc)
         return 1
     finally:
         if hasattr(signal, "SIGALRM"):
