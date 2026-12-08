@@ -33,17 +33,17 @@ Open-source extraction engine that converts real-time Schumann Resonance spectro
 
 | Field | Type | Meaning |
 |---|---|---|
-| `schema_version` | string | Layout version (`1.0.0`) |
+| `schema_version` | string | Layout version (`2.0.0`) |
 | `source` | `"tomsk"` or `"cumiana"` | Station of the image |
 | `station_timezone_original` | string | Station time zone, e.g. `UTC+7` |
 | `generated_at_utc` | string | UTC ISO-8601 ending in `Z` |
 | `frequency_axis_hz` | list of floats | One value per intensity column |
 | `timestamps_utc` | list of strings | UTC ISO-8601 ending in `Z`, ascending; may have gaps |
-| `intensities` | list of lists of int | One row per timestamp, one int `0..1000` per frequency (relative color position, not physical amplitude) |
-| `harmonics` | object | Keys `"7.83"`, `"14.3"`, `"20.8"`, `"27.3"`, `"33.8"`; one list per key with one value per timestamp |
+| `intensities` | list of lists of int or `null` | One row per timestamp, one int `0..1000` per frequency (relative color position, not physical amplitude), or `null` for a cell under an ignored overlay (e.g. the station logo): no data, never a measurement |
+| `harmonics` | object | Keys `"7.83"`, `"14.3"`, `"20.8"`, `"27.3"`, `"33.8"`; one list per key with one value per timestamp: int `0..1000`, or `null` when every cell of the band is under an overlay |
 | `quality` | object | `status` (`ok`, `degraded`, `offline`), `missing_columns` (int >= 0), `saturation_ratio` (0..1) |
 
-`validate_dataset_contract` in `extractor.py` enforces this layout before anything is written or sent. Receivers should upsert by `source` and timestamp: once a day the whole 72 h canvas is sent again so late-filled columns replace earlier values.
+`validate_dataset_contract` in `extractor.py` enforces this layout before anything is written or sent. Receivers should upsert by `source` and timestamp: once a day the whole 72 h canvas is sent again so late-filled columns replace earlier values. A later `null` must never overwrite a stored value.
 
 ## Configuration
 | Variable | Default | Purpose |

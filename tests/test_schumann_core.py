@@ -9,6 +9,7 @@ import tempfile
 import signal
 import time
 import unittest
+from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -253,11 +254,34 @@ class ExtractionTest(unittest.TestCase):
         ds = SpectrogramExtractor().extract(img, PROFILE, reference_utc=ref)
         self.assertEqual(ds["quality"]["saturation_ratio"], 0.0)
         self.assertEqual(ds["timestamps_utc"][-1], "2026-12-05T16:00:00Z")
-        self.assertEqual(ds["intensities"][-1][0], 0)  # 0 Hz cell under the logo carries no data
+        self.assertIsNone(ds["intensities"][-1][0])  # 0 Hz cell under the logo carries no data
+        self.assertIsNotNone(ds["intensities"][-1][ds["frequency_axis_hz"].index(7.5)])  # logo ends at 7.4 Hz
+        self.assertTrue(all(v is not None for series in ds["harmonics"].values() for v in series))
 
         # Without data under the logo, the logo itself must not extend the data end
         ds_short = SpectrogramExtractor().extract(synthetic(), PROFILE, reference_utc=REFERENCE)
         self.assertEqual(ds_short["timestamps_utc"][-1], "2026-12-05T13:15:00Z")
+
+    def test_harmonic_is_null_only_when_whole_band_is_masked(self) -> None:
+        profile = replace(PROFILE, ignore_rects=[[1436, 0, 1500, 120]])  # covers the 7.83 Hz band too
+        last = datetime(2026, 12, 5, 23, 0)
+        img = generate_synthetic_spectrogram(day1=DAY1, data_end_col=data_end_for(PROFILE, DAY1, last))
+        ref = datetime(2026, 12, 5, 23, 5, tzinfo=TOMSK).astimezone(timezone.utc)
+        ds = SpectrogramExtractor().extract(img, profile, reference_utc=ref)
+        self.assertIsNone(ds["harmonics"]["7.83"][-1])
+        self.assertIsNotNone(ds["harmonics"]["7.83"][0])
+
+    def test_contract_accepts_null_and_rejects_bad_cells(self) -> None:
+        ds = SpectrogramExtractor().extract(synthetic(), PROFILE, reference_utc=REFERENCE)
+        ds["intensities"][0][0] = None
+        ds["harmonics"]["7.83"][0] = None
+        validate_dataset_contract(ds)
+        for bad in (True, "5", 1001):
+            for target in (ds["intensities"][0], ds["harmonics"]["7.83"]):
+                target[1] = bad
+                with self.assertRaises(ValueError):
+                    validate_dataset_contract(ds)
+                target[1] = 0
 
 
 class FetcherTest(unittest.TestCase):

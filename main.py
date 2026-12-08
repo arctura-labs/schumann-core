@@ -307,7 +307,7 @@ def run_pipeline(
     if resolved_webhook_url and stale:
         logger.warning("Data ends at %s (stale or frozen upstream); nothing ingested.", data_end_utc)
     elif resolved_webhook_url:
-        # Daily full resend: the upsert replaces zeros under the logo and columns the source filled late.
+        # Daily full resend: the upsert replaces nulls under the logo and columns the source filled late.
         needs_full_backfill = (
             (not last_ingested_ts) or force or multi_day_was_missing or _full_sync_due(prior_state, now_utc)
         )

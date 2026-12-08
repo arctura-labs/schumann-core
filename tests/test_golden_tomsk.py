@@ -93,7 +93,7 @@ class GoldenTomskTest(unittest.TestCase):
 
     def test_06_physical_sanity(self) -> None:
         freqs = self.day["frequency_axis_hz"]
-        grid = np.array(self.day["intensities"])
+        grid = np.array(self.day["intensities"], dtype=float)
         fundamental = np.median(grid[:, freqs.index(7.5) : freqs.index(8.2) + 1])
         calm = np.median(grid[:, freqs.index(10.5) : freqs.index(11.0) + 1])
         self.assertGreater(fundamental, calm)

@@ -305,7 +305,7 @@ class SpectrogramExtractor:
         data_window_cols = window_cols[has_data[window_cols]]
         missing_columns = int(window_cols.size - data_window_cols.size)
 
-        # 5. Map pixels to calibrated intensities; masked overlay cells carry no data (0).
+        # 5. Map pixels to calibrated intensities; masked overlay cells are null in the output (no data).
         sub_rgb = plot_rgb[:, data_window_cols, :]
         sub_masked = plot_masked[:, data_window_cols]
         intensities = self.calibrator.map_pixels(sub_rgb, calibration).astype(np.int16)
@@ -322,6 +322,9 @@ class SpectrogramExtractor:
         rows = np.clip(np.rint(frac * plot_h).astype(np.int32), 0, plot_h - 1)
 
         grid = intensities[rows, :].T  # (time, freq)
+        grid_masked = sub_masked[rows, :].T
+        out_grid = grid.astype(object)  # python ints, as the contract requires
+        out_grid[grid_masked] = None
         saturated = ((whiteout[rows, :].T) | (grid >= self.saturation_intensity_threshold)) & ~sub_masked[rows, :].T
         unmasked_cells = ~sub_masked[rows, :].T
         saturation_ratio = (
@@ -335,12 +338,14 @@ class SpectrogramExtractor:
             stale=stale,
         )
 
-        harmonics: dict[str, list[int]] = {}
+        harmonics: dict[str, list[int | None]] = {}
         for mode_label, center_hz in HARMONIC_MODES:
             band = np.where(np.abs(freq_axis - center_hz) <= profile.harmonic_half_band_hz + 1e-6)[0]
             if band.size == 0:
                 band = np.array([int(np.argmin(np.abs(freq_axis - center_hz)))])
-            harmonics[mode_label] = [int(v) for v in np.max(grid[:, band], axis=1)]
+            # null only when every cell of the band is under an overlay
+            band_max = np.where(grid_masked[:, band], -1, grid[:, band]).max(axis=1)
+            harmonics[mode_label] = [None if v < 0 else int(v) for v in band_max]
 
         dataset: dict[str, Any] = {
             "schema_version": SCHEMA_VERSION,
@@ -349,7 +354,7 @@ class SpectrogramExtractor:
             "generated_at_utc": format_utc_iso8601(generated_at_utc or now_utc),
             "frequency_axis_hz": [round(float(f), 2) for f in freq_axis],
             "timestamps_utc": [format_utc_iso8601(col_utc[c]) for c in data_window_cols],  # type: ignore[arg-type]
-            "intensities": grid.tolist(),
+            "intensities": out_grid.tolist(),
             "harmonics": harmonics,
             "quality": {
                 "status": status,
@@ -375,6 +380,14 @@ class SpectrogramExtractor:
         if missing_columns > 0 or saturation_ratio >= self.degraded_saturation_threshold:
             return "degraded"
         return "ok"
+
+
+def _check_intensity(val: Any) -> None:
+    """Contract cell: int 0..1000, or None for a cell under an ignored overlay."""
+    if val is None:
+        return
+    if not isinstance(val, int) or isinstance(val, bool) or not (INTENSITY_MIN <= val <= INTENSITY_MAX):
+        raise ValueError(f"Intensity value out of integer bounds [0, 1000]: {val!r}")
 
 
 def validate_dataset_contract(dataset: dict[str, Any]) -> None:
@@ -423,8 +436,7 @@ def validate_dataset_contract(dataset: dict[str, Any]) -> None:
                 f"intensities[{row_idx}] length ({len(row)}) does not match frequency_axis_hz ({num_freqs})"
             )
         for val in row:
-            if not isinstance(val, int) or isinstance(val, bool) or not (INTENSITY_MIN <= val <= INTENSITY_MAX):
-                raise ValueError(f"Intensity value out of integer bounds [0, 1000]: {val!r}")
+            _check_intensity(val)
 
     expected_harmonics = {label for label, _ in HARMONIC_MODES}
     harmonics = dataset["harmonics"]
@@ -433,6 +445,8 @@ def validate_dataset_contract(dataset: dict[str, Any]) -> None:
     for key, series in harmonics.items():
         if len(series) != len(timestamps):
             raise ValueError(f"harmonics['{key}'] length ({len(series)}) != timestamps ({len(timestamps)})")
+        for val in series:
+            _check_intensity(val)
 
     quality = dataset["quality"]
     if quality.get("status") not in ("ok", "degraded", "offline"):
