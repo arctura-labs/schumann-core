@@ -23,7 +23,6 @@ import numpy as np
 from calibrator import ColorbarCalibrator
 from extractor import (
     DEFAULT_PROFILE_PATH,
-    SCHEMA_VERSION,
     LayoutError,
     SpectrogramExtractor,
     StaleSourceError,
@@ -206,7 +205,7 @@ class ExtractionTest(unittest.TestCase):
             synthetic(harmonic_amplitudes=expected_modes), PROFILE, reference_utc=REFERENCE
         )
         validate_dataset_contract(ds)
-        self.assertEqual(ds["schema_version"], SCHEMA_VERSION)
+        self.assertEqual(ds["schema_version"], "2.0.0")
         self.assertEqual(ds["frequency_axis_hz"][:4], [0.0, 0.1, 0.2, 0.3])
         self.assertEqual(ds["frequency_axis_hz"][-1], 40.0)
         self.assertEqual(len(ds["frequency_axis_hz"]), 401)

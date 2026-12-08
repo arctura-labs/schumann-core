@@ -16,7 +16,7 @@ from PIL import Image
 from calibrator import BoundingBox, ColorbarCalibrator, INTENSITY_MAX, INTENSITY_MIN, rgb_to_cielab
 from fetcher import MAX_IMAGE_PIXELS, StationSource
 
-SCHEMA_VERSION: str = "1.0.0"
+SCHEMA_VERSION: str = "2.0.0"
 QualityStatus = Literal["ok", "degraded", "offline"]
 
 HARMONIC_MODES: tuple[tuple[str, float], ...] = (

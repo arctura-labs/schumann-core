@@ -43,7 +43,7 @@ Open-source extraction engine that converts real-time Schumann Resonance spectro
 | `harmonics` | object | Keys `"7.83"`, `"14.3"`, `"20.8"`, `"27.3"`, `"33.8"`; one list per key with one value per timestamp: int `0..1000`, or `null` when every cell of the band is under an overlay |
 | `quality` | object | `status` (`ok`, `degraded`, `offline`), `missing_columns` (int >= 0), `saturation_ratio` (0..1) |
 
-`validate_dataset_contract` in `extractor.py` enforces this layout before anything is written or sent. Receivers should upsert by `source` and timestamp: once a day the whole 72 h canvas is sent again so late-filled columns replace earlier values. A later `null` must never overwrite a stored value.
+`validate_dataset_contract` in `extractor.py` enforces this layout before anything is written or sent. Receivers should upsert by `source` and timestamp: once a day the whole 72 h canvas is sent again so late-filled columns replace earlier values. A later `null` must never overwrite a stored value, except when the frequency axis length changed: then the new payload wins entirely, nulls included.
 
 ## Configuration
 | Variable | Default | Purpose |
