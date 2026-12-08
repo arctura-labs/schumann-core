@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import stat
@@ -29,7 +30,7 @@ from extractor import (
     load_profile,
     validate_dataset_contract,
 )
-from fetcher import DEFAULT_USER_AGENT, FetchError, SpectrogramFetcher, StationFetchConfig
+from fetcher import DEFAULT_USER_AGENT, DownloadTimeoutError, FetchError, SpectrogramFetcher, StationFetchConfig
 from main import WebhookError, post_ingest_webhook, _full_sync_due, build_incremental_slice, main, run_pipeline, write_json_atomic
 from tests.synthetic_spectrogram import (
     PROFILE,
@@ -741,6 +742,124 @@ class CliTest(unittest.TestCase):
             code = main(["--input-image", str(bad), "--output-dir", str(base / "out2")])
             self.assertNotEqual(code, 0)
             self.assertFalse((base / "out2" / "latest_24h.json").exists())
+
+
+class RunStatusTest(unittest.TestCase):
+    T0 = datetime(2026, 12, 8, 10, 0, tzinfo=timezone.utc)
+
+    def _main(self, out: Path, now: datetime, fetcher_transport: httpx.MockTransport | None = None, **pipeline: Any) -> int:
+        patches = [mock.patch.dict(os.environ, {"INGEST_WEBHOOK_URL": ""})]
+        if fetcher_transport is not None:
+            fetcher = SpectrogramFetcher(sleep_fn=lambda _: None, transport=fetcher_transport)
+            patches.append(mock.patch("main.SpectrogramFetcher", return_value=fetcher))
+        if pipeline:
+            patches.append(mock.patch("main.run_pipeline", **pipeline))
+        with contextlib.ExitStack() as stack:
+            for patch in patches:
+                stack.enter_context(patch)
+            return main(["--output-dir", str(out)], now_fn=lambda: now)
+
+    def _status(self, out: Path) -> dict[str, Any]:
+        return json.loads((out / "run_status.json").read_text(encoding="utf-8"))
+
+    def test_outcome_and_exit_code_per_failure_kind(self) -> None:
+        def status(code: int) -> httpx.MockTransport:
+            return httpx.MockTransport(lambda r: httpx.Response(code, request=r))
+
+        def refused(request: httpx.Request) -> httpx.Response:
+            raise httpx.ConnectError("down", request=request)
+
+        def only_first_refused(request: httpx.Request) -> httpx.Response:
+            if "sos70" in request.url.host:
+                raise httpx.ConnectError("down", request=request)
+            return httpx.Response(404, request=request)
+
+        cases: list[tuple[str, int, dict[str, Any]]] = [
+            ("processed", 0, {"return_value": {}}),
+            ("unchanged", 0, {"return_value": None}),
+            ("source_stale", 3, {"side_effect": StaleSourceError("old")}),
+            ("layout_error", 1, {"side_effect": LayoutError("size")}),
+            ("webhook_error", 1, {"side_effect": WebhookError("HTTP 500")}),
+            ("error", 1, {"side_effect": RuntimeError("boom")}),
+            ("error", 1, {"side_effect": main_module.JobTimeout("alarm")}),
+            ("fetch_rejected", 1, {"transport": status(503)}),
+            ("fetch_unreachable", 1, {"transport": httpx.MockTransport(refused)}),
+            ("fetch_rejected", 1, {"transport": httpx.MockTransport(only_first_refused)}),
+            ("fetch_rejected", 1, {"transport": status(200)}),  # empty body: the source answered
+        ]
+        for outcome, code, kwargs in cases:
+            with self.subTest(outcome=outcome, kwargs=list(kwargs)), tempfile.TemporaryDirectory() as tmp_dir:
+                out = Path(tmp_dir)
+                transport = kwargs.pop("transport", None)
+                self.assertEqual(self._main(out, self.T0, transport, **kwargs), code)
+                self.assertEqual(self._status(out)["outcome"], outcome)
+
+    def test_download_deadline_counts_as_not_reached(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir, mock.patch(
+            "fetcher.SpectrogramFetcher._download_url", side_effect=DownloadTimeoutError("slow")
+        ):
+            self.assertEqual(self._main(Path(tmp_dir), self.T0, httpx.MockTransport(lambda r: httpx.Response(200))), 1)
+            self.assertEqual(self._status(Path(tmp_dir))["outcome"], "fetch_unreachable")
+
+    def test_real_run_records_processed_with_fixed_fields(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            out = Path(tmp_dir)
+            img = CliTest()._today_image(out)
+            with mock.patch.dict(os.environ, {"INGEST_WEBHOOK_URL": ""}):
+                self.assertEqual(main(["--input-image", str(img), "--output-dir", str(out)], now_fn=lambda: self.T0), 0)
+            self.assertEqual(
+                self._status(out),
+                {
+                    "schema_version": "1",
+                    "source": "tomsk",
+                    "finished_at_utc": "2026-12-08T10:00:00Z",
+                    "outcome": "processed",
+                    "outcome_since_utc": "2026-12-08T10:00:00Z",
+                    "previous_outcome": None,
+                },
+            )
+
+    def test_outcome_since_kept_while_outcome_repeats_and_reset_on_change(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            out = Path(tmp_dir)
+            self._main(out, self.T0, side_effect=StaleSourceError("old"))
+            self._main(out, self.T0 + timedelta(minutes=15), side_effect=StaleSourceError("old"))
+            status = self._status(out)
+            self.assertEqual(status["finished_at_utc"], "2026-12-08T10:15:00Z")
+            self.assertEqual(status["outcome_since_utc"], "2026-12-08T10:00:00Z")
+            self.assertIsNone(status["previous_outcome"])
+
+            self._main(out, self.T0 + timedelta(minutes=30), return_value={})
+            status = self._status(out)
+            self.assertEqual(status["outcome"], "processed")
+            self.assertEqual(status["previous_outcome"], "source_stale")
+            self.assertEqual(status["outcome_since_utc"], "2026-12-08T10:30:00Z")
+
+            # A repeat after a change keeps the earlier previous_outcome
+            self._main(out, self.T0 + timedelta(minutes=45), return_value={})
+            status = self._status(out)
+            self.assertEqual(status["previous_outcome"], "source_stale")
+            self.assertEqual(status["outcome_since_utc"], "2026-12-08T10:30:00Z")
+
+    def test_unreadable_previous_file_starts_from_scratch(self) -> None:
+        bad_files = [b"{not json", b"[]", b'{"outcome": "weird", "outcome_since_utc": "2026-12-01T00:00:00Z"}',
+                     b'{"outcome": "processed", "outcome_since_utc": "yesterday"}']
+        for raw in bad_files:
+            with self.subTest(raw=raw), tempfile.TemporaryDirectory() as tmp_dir:
+                out = Path(tmp_dir)
+                (out / "run_status.json").write_bytes(raw)
+                self.assertEqual(self._main(out, self.T0, return_value={}), 0)
+                status = self._status(out)
+                self.assertEqual(status["outcome_since_utc"], "2026-12-08T10:00:00Z")
+                self.assertIsNone(status["previous_outcome"])
+
+    def test_write_failure_never_changes_exit_code(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir, mock.patch(
+            "main.write_json_atomic", side_effect=OSError("disk full")
+        ):
+            self.assertEqual(self._main(Path(tmp_dir), self.T0, return_value={}), 0)
+            self.assertEqual(self._main(Path(tmp_dir), self.T0, side_effect=StaleSourceError("old")), 3)
+            self.assertFalse((Path(tmp_dir) / "run_status.json").exists())
 
 
 if __name__ == "__main__":
