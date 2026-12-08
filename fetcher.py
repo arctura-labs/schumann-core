@@ -248,6 +248,7 @@ class SpectrogramFetcher:
                 except FetchError as exc:
                     logger.warning("Mirror %s failed for station '%s': %s", url, config.source, exc)
                     errors.append(str(exc))
+                    # shortcut: with mixed attempts on one URL only the last cause counts (e.g. 503 then ConnectError = unreached).
                     reached = reached or not (
                         isinstance(exc, DownloadTimeoutError) or isinstance(exc.__cause__, httpx.TransportError)
                     )

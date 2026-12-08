@@ -323,6 +323,38 @@ class FetcherTest(unittest.TestCase):
             output_path.unlink()
             self.assertFalse(fetcher.fetch_station(cfg, state_path=state_path, output_path=output_path).unchanged)
 
+    def test_reached_tells_http_answers_from_transport_failures(self) -> None:
+        def refused(request: httpx.Request) -> httpx.Response:
+            raise httpx.ConnectError("down", request=request)
+
+        def to_http(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(302, headers={"Location": "http://example.test/x.png"}, request=request)
+
+        def loop(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(302, headers={"Location": "https://example.test/again"}, request=request)
+
+        cfg = StationFetchConfig(source="tomsk", urls=("https://a.test/x.png", "https://b.test/x.png"))
+        cases = {
+            "503": (lambda r: httpx.Response(503, request=r), True),
+            "404": (lambda r: httpx.Response(404, request=r), True),
+            "transport": (refused, False),
+            "redirect to http": (to_http, True),
+            "too many redirects": (loop, True),
+        }
+        for name, (handler, reached) in cases.items():
+            with self.subTest(name):
+                fetcher = SpectrogramFetcher(sleep_fn=lambda _: None, transport=httpx.MockTransport(handler))
+                with self.assertRaises(FetchError) as caught:
+                    fetcher.fetch_station(cfg)
+                self.assertIs(caught.exception.reached, reached)
+
+        def mixed(request: httpx.Request) -> httpx.Response:
+            return refused(request) if request.url.host == "a.test" else httpx.Response(404, request=request)
+
+        with self.assertRaises(FetchError) as caught:
+            SpectrogramFetcher(sleep_fn=lambda _: None, transport=httpx.MockTransport(mixed)).fetch_station(cfg)
+        self.assertTrue(caught.exception.reached)
+
     def test_total_download_deadline_stops_a_slow_stream(self) -> None:
         ticks = iter(range(0, 1000, 40))  # each clock read advances 40 s
 
@@ -682,16 +714,19 @@ class WebhookRetryTest(unittest.TestCase):
         self.assertEqual(self.calls, 3)
 
 
+def _today_image(base: Path) -> Path:
+    now_local = datetime.now(TOMSK).replace(tzinfo=None)
+    day1 = now_local.date() - timedelta(days=2)
+    img = generate_synthetic_spectrogram(
+        day1=day1, data_end_col=data_end_for(PROFILE, day1, now_local - timedelta(minutes=10))
+    )
+    path = base / "synthetic_tomsk.png"
+    img.save(path, format="PNG")
+    return path
+
+
 class CliTest(unittest.TestCase):
-    def _today_image(self, base: Path) -> Path:
-        now_local = datetime.now(TOMSK).replace(tzinfo=None)
-        day1 = now_local.date() - timedelta(days=2)
-        img = generate_synthetic_spectrogram(
-            day1=day1, data_end_col=data_end_for(PROFILE, day1, now_local - timedelta(minutes=10))
-        )
-        path = base / "synthetic_tomsk.png"
-        img.save(path, format="PNG")
-        return path
+    _today_image = staticmethod(_today_image)
 
     def test_cli_offline_image_execution(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
@@ -804,7 +839,7 @@ class RunStatusTest(unittest.TestCase):
     def test_real_run_records_processed_with_fixed_fields(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
             out = Path(tmp_dir)
-            img = CliTest()._today_image(out)
+            img = _today_image(out)
             with mock.patch.dict(os.environ, {"INGEST_WEBHOOK_URL": ""}):
                 self.assertEqual(main(["--input-image", str(img), "--output-dir", str(out)], now_fn=lambda: self.T0), 0)
             self.assertEqual(
@@ -843,7 +878,12 @@ class RunStatusTest(unittest.TestCase):
 
     def test_unreadable_previous_file_starts_from_scratch(self) -> None:
         bad_files = [b"{not json", b"[]", b'{"outcome": "weird", "outcome_since_utc": "2026-12-01T00:00:00Z"}',
-                     b'{"outcome": "processed", "outcome_since_utc": "yesterday"}']
+                     b'{"outcome": "processed", "outcome_since_utc": "yesterday"}',
+                     b'{"outcome": "processed", "outcome_since_utc": 123}',
+                     b'{"outcome": "processed", "outcome_since_utc": null}',
+                     b'{"outcome": ["x"], "outcome_since_utc": "2026-12-01T00:00:00Z"}',
+                     b"[" * 100_000,  # RecursionError in the JSON parser
+                     b'{"outcome": "processed", "outcome_since_utc": "2026-12-01T00:00:00Z", "pad": "' + b"x" * 5000 + b'"}']
         for raw in bad_files:
             with self.subTest(raw=raw), tempfile.TemporaryDirectory() as tmp_dir:
                 out = Path(tmp_dir)
@@ -852,6 +892,32 @@ class RunStatusTest(unittest.TestCase):
                 status = self._status(out)
                 self.assertEqual(status["outcome_since_utc"], "2026-12-08T10:00:00Z")
                 self.assertIsNone(status["previous_outcome"])
+
+    def test_special_previous_files_are_refused_without_opening(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            out = Path(tmp_dir)
+            target = out / "elsewhere.json"
+            target.write_text('{"outcome": "error", "outcome_since_utc": "2026-12-01T00:00:00Z"}')
+            (out / "run_status.json").symlink_to(target)
+            self.assertEqual(self._main(out, self.T0, return_value={}), 0)
+            self.assertFalse((out / "run_status.json").is_symlink())
+            self.assertEqual(self._status(out)["previous_outcome"], None)
+            self.assertIn("2026-12-01", target.read_text())  # the link target was not written through
+
+            (out / "run_status.json").unlink()
+            os.mkfifo(out / "run_status.json")  # opening it would block forever
+            self.assertEqual(self._main(out, self.T0, return_value={}), 0)
+
+    def test_previous_fields_are_validated_and_normalized(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            out = Path(tmp_dir)
+            (out / "run_status.json").write_text(
+                '{"outcome": "processed", "outcome_since_utc": "2026-12-01T05:00:00+05:00", "previous_outcome": "bogus"}'
+            )
+            self._main(out, self.T0, return_value={})
+            status = self._status(out)
+            self.assertEqual(status["outcome_since_utc"], "2026-12-01T00:00:00Z")
+            self.assertIsNone(status["previous_outcome"])
 
     def test_write_failure_never_changes_exit_code(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir, mock.patch(
