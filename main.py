@@ -45,6 +45,7 @@ FULL_SYNC_INTERVAL = timedelta(hours=24)
 WEBHOOK_CHUNK_TIMESTAMPS = 288  # ~0.5 MB per POST
 RUN_STATUS_FILENAME = "run_status.json"
 RUN_STATUS_SCHEMA_VERSION = "1"
+RUN_STATUS_MAX_BYTES = 4096
 RUN_OUTCOMES = frozenset(
     {
         "processed",
@@ -378,19 +379,33 @@ def run_pipeline(
 
 
 def _read_previous_run_status(path: Path) -> dict[str, Any] | None:
-    """Previous run_status.json, or None when missing or unusable (then the history restarts)."""
-    try:
-        previous = json.loads(path.read_text(encoding="utf-8"))
-        _parse_utc(previous["outcome_since_utc"])
-        if previous["outcome"] in RUN_OUTCOMES:
-            return previous
-    except FileNotFoundError:
+    """Previous run_status.json normalized, or None when missing or unusable (then the history restarts).
+
+    The file is only a history hint, so any problem with it counts as unreadable. Special files are
+    refused before opening: the job alarm is already cleared when this runs.
+    """
+    if not path.is_symlink() and not path.exists():
         return None
-    except (OSError, ValueError, KeyError, TypeError) as exc:
+    try:
+        if path.is_symlink() or not path.is_file():
+            raise ValueError("not a regular file")
+        with path.open("rb") as handle:
+            raw = handle.read(RUN_STATUS_MAX_BYTES + 1)
+        if len(raw) > RUN_STATUS_MAX_BYTES:
+            raise ValueError(f"larger than {RUN_STATUS_MAX_BYTES} bytes")
+        previous = json.loads(raw)
+        if previous["outcome"] not in RUN_OUTCOMES:
+            raise ValueError(f"unknown outcome {previous['outcome']!r}")
+        since = _parse_utc(previous["outcome_since_utc"]).astimezone(timezone.utc)
+        before = previous.get("previous_outcome")
+        return {
+            "outcome": previous["outcome"],
+            "outcome_since_utc": since.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "previous_outcome": before if isinstance(before, str) and before in RUN_OUTCOMES else None,
+        }
+    except Exception as exc:
         logger.warning("Ignoring unreadable %s: %s", path, exc)
         return None
-    logger.warning("Ignoring %s with unknown outcome %r", path, previous["outcome"])
-    return None
 
 
 def record_run_status(output_dir: Path, source: str, outcome: str, now_utc: datetime) -> None:
@@ -400,7 +415,7 @@ def record_run_status(output_dir: Path, source: str, outcome: str, now_utc: date
     try:
         previous = _read_previous_run_status(path)
         if previous and previous["outcome"] == outcome:
-            since, previous_outcome = previous["outcome_since_utc"], previous.get("previous_outcome")
+            since, previous_outcome = previous["outcome_since_utc"], previous["previous_outcome"]
         else:
             since, previous_outcome = stamp, previous["outcome"] if previous else None
         write_json_atomic(
