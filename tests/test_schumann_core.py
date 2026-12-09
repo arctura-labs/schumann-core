@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import stat
@@ -29,7 +30,7 @@ from extractor import (
     load_profile,
     validate_dataset_contract,
 )
-from fetcher import DEFAULT_USER_AGENT, FetchError, SpectrogramFetcher, StationFetchConfig
+from fetcher import DEFAULT_USER_AGENT, DownloadTimeoutError, FetchError, SpectrogramFetcher, StationFetchConfig
 from main import WebhookError, post_ingest_webhook, _full_sync_due, build_incremental_slice, main, run_pipeline, write_json_atomic
 from tests.synthetic_spectrogram import (
     PROFILE,
@@ -321,6 +322,38 @@ class FetcherTest(unittest.TestCase):
 
             output_path.unlink()
             self.assertFalse(fetcher.fetch_station(cfg, state_path=state_path, output_path=output_path).unchanged)
+
+    def test_reached_tells_http_answers_from_transport_failures(self) -> None:
+        def refused(request: httpx.Request) -> httpx.Response:
+            raise httpx.ConnectError("down", request=request)
+
+        def to_http(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(302, headers={"Location": "http://example.test/x.png"}, request=request)
+
+        def loop(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(302, headers={"Location": "https://example.test/again"}, request=request)
+
+        cfg = StationFetchConfig(source="tomsk", urls=("https://a.test/x.png", "https://b.test/x.png"))
+        cases = {
+            "503": (lambda r: httpx.Response(503, request=r), True),
+            "404": (lambda r: httpx.Response(404, request=r), True),
+            "transport": (refused, False),
+            "redirect to http": (to_http, True),
+            "too many redirects": (loop, True),
+        }
+        for name, (handler, reached) in cases.items():
+            with self.subTest(name):
+                fetcher = SpectrogramFetcher(sleep_fn=lambda _: None, transport=httpx.MockTransport(handler))
+                with self.assertRaises(FetchError) as caught:
+                    fetcher.fetch_station(cfg)
+                self.assertIs(caught.exception.reached, reached)
+
+        def mixed(request: httpx.Request) -> httpx.Response:
+            return refused(request) if request.url.host == "a.test" else httpx.Response(404, request=request)
+
+        with self.assertRaises(FetchError) as caught:
+            SpectrogramFetcher(sleep_fn=lambda _: None, transport=httpx.MockTransport(mixed)).fetch_station(cfg)
+        self.assertTrue(caught.exception.reached)
 
     def test_total_download_deadline_stops_a_slow_stream(self) -> None:
         ticks = iter(range(0, 1000, 40))  # each clock read advances 40 s
@@ -681,16 +714,19 @@ class WebhookRetryTest(unittest.TestCase):
         self.assertEqual(self.calls, 3)
 
 
+def _today_image(base: Path) -> Path:
+    now_local = datetime.now(TOMSK).replace(tzinfo=None)
+    day1 = now_local.date() - timedelta(days=2)
+    img = generate_synthetic_spectrogram(
+        day1=day1, data_end_col=data_end_for(PROFILE, day1, now_local - timedelta(minutes=10))
+    )
+    path = base / "synthetic_tomsk.png"
+    img.save(path, format="PNG")
+    return path
+
+
 class CliTest(unittest.TestCase):
-    def _today_image(self, base: Path) -> Path:
-        now_local = datetime.now(TOMSK).replace(tzinfo=None)
-        day1 = now_local.date() - timedelta(days=2)
-        img = generate_synthetic_spectrogram(
-            day1=day1, data_end_col=data_end_for(PROFILE, day1, now_local - timedelta(minutes=10))
-        )
-        path = base / "synthetic_tomsk.png"
-        img.save(path, format="PNG")
-        return path
+    _today_image = staticmethod(_today_image)
 
     def test_cli_offline_image_execution(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
@@ -741,6 +777,155 @@ class CliTest(unittest.TestCase):
             code = main(["--input-image", str(bad), "--output-dir", str(base / "out2")])
             self.assertNotEqual(code, 0)
             self.assertFalse((base / "out2" / "latest_24h.json").exists())
+
+
+class RunStatusTest(unittest.TestCase):
+    T0 = datetime(2026, 12, 8, 10, 0, tzinfo=timezone.utc)
+
+    def _main(self, out: Path, now: datetime, fetcher_transport: httpx.MockTransport | None = None, **pipeline: Any) -> int:
+        patches = [mock.patch.dict(os.environ, {"INGEST_WEBHOOK_URL": ""})]
+        if fetcher_transport is not None:
+            fetcher = SpectrogramFetcher(sleep_fn=lambda _: None, transport=fetcher_transport)
+            patches.append(mock.patch("main.SpectrogramFetcher", return_value=fetcher))
+        if pipeline:
+            patches.append(mock.patch("main.run_pipeline", **pipeline))
+        with contextlib.ExitStack() as stack:
+            for patch in patches:
+                stack.enter_context(patch)
+            return main(["--output-dir", str(out)], now_fn=lambda: now)
+
+    def _status(self, out: Path) -> dict[str, Any]:
+        return json.loads((out / "run_status.json").read_text(encoding="utf-8"))
+
+    def test_outcome_and_exit_code_per_failure_kind(self) -> None:
+        def status(code: int) -> httpx.MockTransport:
+            return httpx.MockTransport(lambda r: httpx.Response(code, request=r))
+
+        def refused(request: httpx.Request) -> httpx.Response:
+            raise httpx.ConnectError("down", request=request)
+
+        def only_first_refused(request: httpx.Request) -> httpx.Response:
+            if "sos70" in request.url.host:
+                raise httpx.ConnectError("down", request=request)
+            return httpx.Response(404, request=request)
+
+        cases: list[tuple[str, int, dict[str, Any]]] = [
+            ("processed", 0, {"return_value": {}}),
+            ("unchanged", 0, {"return_value": None}),
+            ("source_stale", 3, {"side_effect": StaleSourceError("old")}),
+            ("layout_error", 1, {"side_effect": LayoutError("size")}),
+            ("webhook_error", 1, {"side_effect": WebhookError("HTTP 500")}),
+            ("error", 1, {"side_effect": RuntimeError("boom")}),
+            ("error", 1, {"side_effect": main_module.JobTimeout("alarm")}),
+            ("fetch_rejected", 1, {"transport": status(503)}),
+            ("fetch_unreachable", 1, {"transport": httpx.MockTransport(refused)}),
+            ("fetch_rejected", 1, {"transport": httpx.MockTransport(only_first_refused)}),
+            ("fetch_rejected", 1, {"transport": status(200)}),  # empty body: the source answered
+        ]
+        for outcome, code, kwargs in cases:
+            with self.subTest(outcome=outcome, kwargs=list(kwargs)), tempfile.TemporaryDirectory() as tmp_dir:
+                out = Path(tmp_dir)
+                transport = kwargs.pop("transport", None)
+                self.assertEqual(self._main(out, self.T0, transport, **kwargs), code)
+                self.assertEqual(self._status(out)["outcome"], outcome)
+
+    def test_download_deadline_counts_as_not_reached(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir, mock.patch(
+            "fetcher.SpectrogramFetcher._download_url", side_effect=DownloadTimeoutError("slow")
+        ):
+            self.assertEqual(self._main(Path(tmp_dir), self.T0, httpx.MockTransport(lambda r: httpx.Response(200))), 1)
+            self.assertEqual(self._status(Path(tmp_dir))["outcome"], "fetch_unreachable")
+
+    def test_real_run_records_processed_with_fixed_fields(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            out = Path(tmp_dir)
+            img = _today_image(out)
+            with mock.patch.dict(os.environ, {"INGEST_WEBHOOK_URL": ""}):
+                self.assertEqual(main(["--input-image", str(img), "--output-dir", str(out)], now_fn=lambda: self.T0), 0)
+            self.assertEqual(
+                self._status(out),
+                {
+                    "schema_version": "1",
+                    "source": "tomsk",
+                    "finished_at_utc": "2026-12-08T10:00:00Z",
+                    "outcome": "processed",
+                    "outcome_since_utc": "2026-12-08T10:00:00Z",
+                    "previous_outcome": None,
+                },
+            )
+
+    def test_outcome_since_kept_while_outcome_repeats_and_reset_on_change(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            out = Path(tmp_dir)
+            self._main(out, self.T0, side_effect=StaleSourceError("old"))
+            self._main(out, self.T0 + timedelta(minutes=15), side_effect=StaleSourceError("old"))
+            status = self._status(out)
+            self.assertEqual(status["finished_at_utc"], "2026-12-08T10:15:00Z")
+            self.assertEqual(status["outcome_since_utc"], "2026-12-08T10:00:00Z")
+            self.assertIsNone(status["previous_outcome"])
+
+            self._main(out, self.T0 + timedelta(minutes=30), return_value={})
+            status = self._status(out)
+            self.assertEqual(status["outcome"], "processed")
+            self.assertEqual(status["previous_outcome"], "source_stale")
+            self.assertEqual(status["outcome_since_utc"], "2026-12-08T10:30:00Z")
+
+            # A repeat after a change keeps the earlier previous_outcome
+            self._main(out, self.T0 + timedelta(minutes=45), return_value={})
+            status = self._status(out)
+            self.assertEqual(status["previous_outcome"], "source_stale")
+            self.assertEqual(status["outcome_since_utc"], "2026-12-08T10:30:00Z")
+
+    def test_unreadable_previous_file_starts_from_scratch(self) -> None:
+        bad_files = [b"{not json", b"[]", b'{"outcome": "weird", "outcome_since_utc": "2026-12-01T00:00:00Z"}',
+                     b'{"outcome": "processed", "outcome_since_utc": "yesterday"}',
+                     b'{"outcome": "processed", "outcome_since_utc": 123}',
+                     b'{"outcome": "processed", "outcome_since_utc": null}',
+                     b'{"outcome": ["x"], "outcome_since_utc": "2026-12-01T00:00:00Z"}',
+                     b"[" * 100_000,  # RecursionError in the JSON parser
+                     b'{"outcome": "processed", "outcome_since_utc": "2026-12-01T00:00:00Z", "pad": "' + b"x" * 5000 + b'"}']
+        for raw in bad_files:
+            with self.subTest(raw=raw), tempfile.TemporaryDirectory() as tmp_dir:
+                out = Path(tmp_dir)
+                (out / "run_status.json").write_bytes(raw)
+                self.assertEqual(self._main(out, self.T0, return_value={}), 0)
+                status = self._status(out)
+                self.assertEqual(status["outcome_since_utc"], "2026-12-08T10:00:00Z")
+                self.assertIsNone(status["previous_outcome"])
+
+    def test_special_previous_files_are_refused_without_opening(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            out = Path(tmp_dir)
+            target = out / "elsewhere.json"
+            target.write_text('{"outcome": "error", "outcome_since_utc": "2026-12-01T00:00:00Z"}')
+            (out / "run_status.json").symlink_to(target)
+            self.assertEqual(self._main(out, self.T0, return_value={}), 0)
+            self.assertFalse((out / "run_status.json").is_symlink())
+            self.assertEqual(self._status(out)["previous_outcome"], None)
+            self.assertIn("2026-12-01", target.read_text())  # the link target was not written through
+
+            (out / "run_status.json").unlink()
+            os.mkfifo(out / "run_status.json")  # opening it would block forever
+            self.assertEqual(self._main(out, self.T0, return_value={}), 0)
+
+    def test_previous_fields_are_validated_and_normalized(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            out = Path(tmp_dir)
+            (out / "run_status.json").write_text(
+                '{"outcome": "processed", "outcome_since_utc": "2026-12-01T05:00:00+05:00", "previous_outcome": "bogus"}'
+            )
+            self._main(out, self.T0, return_value={})
+            status = self._status(out)
+            self.assertEqual(status["outcome_since_utc"], "2026-12-01T00:00:00Z")
+            self.assertIsNone(status["previous_outcome"])
+
+    def test_write_failure_never_changes_exit_code(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir, mock.patch(
+            "main.write_json_atomic", side_effect=OSError("disk full")
+        ):
+            self.assertEqual(self._main(Path(tmp_dir), self.T0, return_value={}), 0)
+            self.assertEqual(self._main(Path(tmp_dir), self.T0, side_effect=StaleSourceError("old")), 3)
+            self.assertFalse((Path(tmp_dir) / "run_status.json").exists())
 
 
 if __name__ == "__main__":

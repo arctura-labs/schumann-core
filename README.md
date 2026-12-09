@@ -55,6 +55,33 @@ Open-source extraction engine that converts real-time Schumann Resonance spectro
 | `COLOR_SPACE` | `cielab` | Palette matching space |
 | `INGEST_WEBHOOK_URL` / `INGEST_WEBHOOK_TOKEN` | empty | Optional ingestion webhook |
 
+## Run status and exit codes
+Every run (including failed ones) ends by writing `run_status.json` next to the other outputs. It only states facts about the last run, with no judgement and no thresholds; whoever reads it decides what they mean. If it cannot be written the run only logs a warning and the exit code is unchanged.
+
+```json
+{"schema_version": "1", "source": "tomsk", "finished_at_utc": "2026-12-08T17:45:12Z",
+ "outcome": "source_stale", "outcome_since_utc": "2026-12-06T09:00:03Z", "previous_outcome": "processed"}
+```
+
+| `outcome` | Meaning |
+|---|---|
+| `processed` | Image downloaded and extracted, outputs written (with or without new columns) |
+| `unchanged` | Image identical to the previous one, nothing rewritten |
+| `source_stale` | Image downloaded but its date labels are behind the current day, or it has no data column (`StaleSourceError`) |
+| `fetch_rejected` | No usable image, but at least one URL answered over HTTP (error status, empty/invalid/oversized body, bad redirect) |
+| `fetch_unreachable` | No URL answered over HTTP (DNS, connection, TLS, timeout, total download limit) |
+| `layout_error` | Image downloaded but the layout or palette validation failed (`LayoutError`) |
+| `webhook_error` | Outputs written, ingestion webhook failed |
+| `error` | Any other failure, including the job timeout |
+
+`outcome_since_utc` is when the current `outcome` began (kept while it repeats); `previous_outcome` is the outcome before that, or `null`. An unreadable previous file restarts the history. No run status is written when the profile itself cannot be loaded.
+
+| Exit code | Meaning |
+|---|---|
+| `0` | Success (`processed` or `unchanged`) |
+| `1` | Any failure |
+| `3` | The source is not publishing new data (`source_stale`); logged as a warning without traceback |
+
 ## Tests
 ```
 python -m unittest discover -s tests

@@ -48,7 +48,13 @@ class FetchResult:
 
 
 class FetchError(RuntimeError):
-    """Raised when spectrogram acquisition fails across all configured URLs and retries."""
+    """Raised when spectrogram acquisition fails across all configured URLs and retries.
+
+    `reached` is True when at least one URL answered over HTTP (any status, body or redirect);
+    False when every URL failed by transport or timeout. It is only set on the final error.
+    """
+
+    reached: bool = False
 
 
 class ResponseTooLargeError(FetchError):
@@ -210,6 +216,7 @@ class SpectrogramFetcher:
         state = load_fetch_state(state_path)
         output_exists = output_path is None or output_path.is_file()
         errors: list[str] = []
+        reached = False
 
         with httpx.Client(
             timeout=self.timeout,
@@ -241,7 +248,11 @@ class SpectrogramFetcher:
                 except FetchError as exc:
                     logger.warning("Mirror %s failed for station '%s': %s", url, config.source, exc)
                     errors.append(str(exc))
+                    # shortcut: with mixed attempts on one URL only the last cause counts (e.g. 503 then ConnectError = unreached).
+                    reached = reached or not (
+                        isinstance(exc, DownloadTimeoutError) or isinstance(exc.__cause__, httpx.TransportError)
+                    )
 
-        raise FetchError(
-            f"All URLs failed for station '{config.source}': {'; '.join(errors)}"
-        )
+        final = FetchError(f"All URLs failed for station '{config.source}': {'; '.join(errors)}")
+        final.reached = reached
+        raise final
